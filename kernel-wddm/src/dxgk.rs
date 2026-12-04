@@ -23,6 +23,7 @@ use nv_win_abi::wddm::{
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::mmu::Aperture;
 use nv_win_core::rmapi::{
@@ -126,6 +127,7 @@ pub struct WddmAdapterContext {
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
+    pub display: DisplayEngine,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -259,6 +261,74 @@ pub struct DxgkChildStatus {
     pub child_uid: u32,
     pub value: u8,
     pub _pad: [u8; 7],
+}
+
+/// WDDM `DXGK_DEVICE_DESCRIPTOR` (`+0x00`: `DescriptorOffset`, `+0x04`: `DescriptorLength`, `+0x08`: `DescriptorBuffer`).
+#[repr(C)]
+pub struct DxgkDeviceDescriptor {
+    pub descriptor_offset: u32,
+    pub descriptor_length: u32,
+    pub descriptor_buffer: Pvoid,
+}
+
+/// WDDM `DXGKARG_ISSUPPORTEDVIDPN` (`+0x00`: `hDesiredVidPn`, `+0x08`: `IsVidPnSupported`).
+#[repr(C)]
+pub struct DxgkArgIsSupportedVidPn {
+    pub h_desired_vid_pn: Pvoid,
+    pub is_vid_pn_supported: u8,
+    pub _pad: [u8; 7],
+}
+
+/// WDDM `DXGKARG_SETVIDPNSOURCEADDRESS` (`+0x00`: `VidPnSourceId`, `+0x04`: `PrimarySegment`, `+0x08`: `PrimaryAddress`).
+#[repr(C)]
+pub struct DxgkArgSetVidPnSourceAddress {
+    pub vid_pn_source_id: u32,
+    pub primary_segment: u32,
+    pub primary_address: u64,
+    pub h_allocation: Pvoid,
+    pub context_count: u32,
+    pub _pad: u32,
+}
+
+/// WDDM `DXGKARG_SETVIDPNSOURCEVISIBILITY` (`+0x00`: `VidPnSourceId`, `+0x04`: `Visible`).
+#[repr(C)]
+pub struct DxgkArgSetVidPnSourceVisibility {
+    pub vid_pn_source_id: u32,
+    pub visible: u8,
+    pub _pad: [u8; 3],
+}
+
+/// WDDM `DXGKARG_GETSCANLINE` (`+0x00`: `VidPnTargetId`, `+0x04`: `InVerticalBlank`, `+0x08`: `ScanLine`).
+#[repr(C)]
+pub struct DxgkArgGetScanLine {
+    pub vid_pn_target_id: u32,
+    pub in_vertical_blank: u8,
+    pub _pad: [u8; 3],
+    pub scan_line: u32,
+}
+
+/// WDDM `DXGKARG_CONTROLINTERRUPT2` (`+0x00`: `InterruptType`, `+0x04`: `InterruptState`).
+#[repr(C)]
+pub struct DxgkArgControlInterrupt2 {
+    pub interrupt_type: u32,
+    pub interrupt_state: u32,
+}
+
+/// WDDM `DXGKARG_CONTROLINTERRUPT3` (`+0x00`: `InterruptType`, `+0x04`: `InterruptState`, `+0x08`: `VidPnSourceId`).
+#[repr(C)]
+pub struct DxgkArgControlInterrupt3 {
+    pub interrupt_type: u32,
+    pub interrupt_state: u32,
+    pub vid_pn_source_id: u32,
+}
+
+/// WDDM `DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3` header subset.
+#[repr(C)]
+pub struct DxgkArgSetVidPnSourceAddressMpo3 {
+    pub vid_pn_source_id: u32,
+    pub input_flags: u32,
+    pub output_flags: u32,
+    pub plane_count: u32,
 }
 
 /// WDDM `DXGKARG_CREATEPROCESS` (`+0x00`: `hDxgkProcess`, `+0x08`: `hKmdProcess` out, `+0x10`: `Flags`).
@@ -425,8 +495,9 @@ pub struct DriverInitializationData {
     /// `+0x048` (slot 9): `DxgkDdiQueryChildStatus` (`0x141989240`)
     pub dxgk_ddi_query_child_status:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkChildStatus, u8) -> NtStatusRaw>,
-    /// `+0x050` (slot 10): `DxgkDdiQueryDeviceDescriptor`
-    pub _reserved_50: Pvoid,
+    /// `+0x050` (slot 10): `DxgkDdiQueryDeviceDescriptor` (`0x141989600`)
+    pub dxgk_ddi_query_device_descriptor:
+        Option<unsafe extern "system" fn(Pvoid, u32, *mut DxgkDeviceDescriptor) -> NtStatusRaw>,
     /// `+0x058` (slot 11): `DxgkDdiSetPowerState` (`0x141989e80`)
     pub dxgk_ddi_set_power_state:
         Option<unsafe extern "system" fn(Pvoid, u32, u32, u32) -> NtStatusRaw>,
@@ -474,8 +545,40 @@ pub struct DriverInitializationData {
     /// `+0x110` (slot 34): `DxgkDdiEscape` (`0x14188d3b0`)
     pub dxgk_ddi_escape:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgEscape) -> NtStatusRaw>,
-    /// `+0x118..+0x178`: `CollectDbgInfo` .. `StopCapture` (13 slots)
-    pub _reserved_118_180: [Pvoid; 13],
+    /// `+0x118` (slot 35): `DxgkDdiCollectDbgInfo`
+    pub _reserved_118: Pvoid,
+    /// `+0x120` (slot 36): `DxgkDdiRecommendFunctionalVidPn` (`0x141891550`)
+    pub dxgk_ddi_recommend_functional_vid_pn:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x128` (slot 37): `DxgkDdiIsSupportedVidPn` (`0x14188ed70`)
+    pub dxgk_ddi_is_supported_vid_pn:
+        Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgIsSupportedVidPn) -> NtStatusRaw>,
+    /// `+0x130` (slot 38): `DxgkDdiRecommendMonitorModes` (`0x141892090`)
+    pub dxgk_ddi_recommend_monitor_modes:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x138` (slot 39): `DxgkDdiEnumVidPnCofuncModality` (`0x14188cdb0`)
+    pub dxgk_ddi_enum_vid_pn_cofunc_modality:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x140` (slot 40): `DxgkDdiSetVidPnSourceAddress` (`0x140e077f0`, non-paged)
+    pub dxgk_ddi_set_vid_pn_source_address: Option<
+        unsafe extern "system" fn(Pvoid, *const DxgkArgSetVidPnSourceAddress) -> NtStatusRaw,
+    >,
+    /// `+0x148` (slot 41): `DxgkDdiSetVidPnSourceVisibility` (`0x1418982d0`)
+    pub dxgk_ddi_set_vid_pn_source_visibility: Option<
+        unsafe extern "system" fn(Pvoid, *const DxgkArgSetVidPnSourceVisibility) -> NtStatusRaw,
+    >,
+    /// `+0x150` (slot 42): `DxgkDdiCommitVidPn` (`0x141888cd0`)
+    pub dxgk_ddi_commit_vid_pn: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x158` (slot 43): `DxgkDdiUpdateActiveVidPnPresentPath` (`0x141899600`)
+    pub dxgk_ddi_update_active_vid_pn_present_path:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x160..+0x168`: `RecommendVidPnTopology`, `GetChildContainerId` (2 slots)
+    pub _reserved_160_170: [Pvoid; 2],
+    /// `+0x170` (slot 46): `DxgkDdiGetScanLine` (`0x14188e590`)
+    pub dxgk_ddi_get_scan_line:
+        Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgGetScanLine) -> NtStatusRaw>,
+    /// `+0x178` (slot 47): `DxgkDdiStopCapture`
+    pub _reserved_178: Pvoid,
     /// `+0x180` (slot 48): `DxgkDdiControlInterrupt` (`0x141888e00`)
     pub dxgk_ddi_control_interrupt:
         Option<unsafe extern "system" fn(Pvoid, u32, u8) -> NtStatusRaw>,
@@ -492,8 +595,13 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateContext) -> NtStatusRaw>,
     /// `+0x1d8` (slot 59): `DxgkDdiDestroyContext` (`0x14188b960`)
     pub dxgk_ddi_destroy_context: Option<unsafe extern "system" fn(Pvoid) -> NtStatusRaw>,
-    /// `+0x1e0..+0x2c8`: WDDM 1.1–2.0 slots (30 slots)
-    pub _reserved_1e0_2d0: [Pvoid; 30],
+    /// `+0x1e0..+0x2a0`: WDDM 1.1–1.3 slots (25 slots)
+    pub _reserved_1e0_2a8: [Pvoid; 25],
+    /// `+0x2a8` (slot 85): `DxgkDdiControlInterrupt2` (`0x1418892a0`)
+    pub dxgk_ddi_control_interrupt2:
+        Option<unsafe extern "system" fn(Pvoid, *const DxgkArgControlInterrupt2) -> NtStatusRaw>,
+    /// `+0x2b0..+0x2c8`: WDDM 1.3–2.0 slots (4 slots)
+    pub _reserved_2b0_2d0: [Pvoid; 4],
     /// `+0x2d0` (slot 90): `DxgkDdiSubmitCommandVirtual` (`0x140e087e0`, non-paged)
     pub dxgk_ddi_submit_command_virtual:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgSubmitCommandVirtual) -> NtStatusRaw>,
@@ -516,8 +624,14 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateProcess) -> NtStatusRaw>,
     /// `+0x308` (slot 97): `DxgkDdiDestroyProcess` (`0x14188c1f0`)
     pub dxgk_ddi_destroy_process: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x310..+0x378`: WDDM 2.0–2.3 slots (14 slots)
-    pub _reserved_310_380: [Pvoid; 14],
+    /// `+0x310..+0x340`: WDDM 2.0–2.1 slots (7 slots)
+    pub _reserved_310_348: [Pvoid; 7],
+    /// `+0x348` (slot 105): `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3` (`0x140e07d90`, non-paged)
+    pub dxgk_ddi_set_vid_pn_source_address_mpo3: Option<
+        unsafe extern "system" fn(Pvoid, *mut DxgkArgSetVidPnSourceAddressMpo3) -> NtStatusRaw,
+    >,
+    /// `+0x350..+0x378`: WDDM 2.1–2.3 slots (6 slots)
+    pub _reserved_350_380: [Pvoid; 6],
     /// `+0x380` (slot 112): `DxgkDdiCreateHwQueue` (`0x14189a5c0`)
     pub dxgk_ddi_create_hw_queue:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateHwQueue) -> NtStatusRaw>,
@@ -532,8 +646,13 @@ pub struct DriverInitializationData {
     /// `+0x430` (slot 134): `DxgkDdiSignalMonitoredFence` (`0x140e09430`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
-    /// `+0x438..+0x608`: Remaining WDDM 2.5–3.3 DDI slots (58 slots)
-    pub _reserved_438_608: [Pvoid; 58],
+    /// `+0x438..+0x4c0`: WDDM 2.5–2.8 slots (18 slots)
+    pub _reserved_438_4c8: [Pvoid; 18],
+    /// `+0x4c8` (slot 153): `DxgkDdiControlInterrupt3` (`0x141889720`)
+    pub dxgk_ddi_control_interrupt3:
+        Option<unsafe extern "system" fn(Pvoid, *const DxgkArgControlInterrupt3) -> NtStatusRaw>,
+    /// `+0x4d0..+0x608`: Remaining WDDM 2.9–3.3 DDI slots (39 slots)
+    pub _reserved_4d0_608: [Pvoid; 39],
 }
 
 // Compile-time layout proofs matching REA offsets from 621.47 nvlddmkm.sys (0x1461f2e10 & 0x1461f3f70).
@@ -549,6 +668,7 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_dpc_routine) == 0x038);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_query_child_relations) == 0x040);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_query_child_status) == 0x048);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_query_device_descriptor) == 0x050);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_power_state) == 0x058);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_reset_device) == 0x068);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_unload) == 0x070);
@@ -569,7 +689,44 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_reset_from_timeout) == 0x100);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_restart_from_timeout) == 0x108);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_escape) == 0x110);
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_recommend_functional_vid_pn
+        ) == 0x120
+    );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_is_supported_vid_pn) == 0x128);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_recommend_monitor_modes) == 0x130);
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_enum_vid_pn_cofunc_modality
+        ) == 0x138
+    );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_vid_pn_source_address) == 0x140);
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_set_vid_pn_source_visibility
+        ) == 0x148
+    );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_commit_vid_pn) == 0x150);
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_update_active_vid_pn_present_path
+        ) == 0x158
+    );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_get_scan_line) == 0x170);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt) == 0x180);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt2) == 0x2a8);
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_set_vid_pn_source_address_mpo3
+        ) == 0x348
+    );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3) == 0x4c8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_destroy_device) == 0x190);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_open_allocation) == 0x198);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_create_context) == 0x1d0);
@@ -635,6 +792,7 @@ impl DriverInitializationData {
             table.dxgk_ddi_dpc_routine = Some(dxgk_ddi_dpc_routine);
             table.dxgk_ddi_query_child_relations = Some(dxgk_ddi_query_child_relations);
             table.dxgk_ddi_query_child_status = Some(dxgk_ddi_query_child_status);
+            table.dxgk_ddi_query_device_descriptor = Some(dxgk_ddi_query_device_descriptor);
             table.dxgk_ddi_set_power_state = Some(dxgk_ddi_set_power_state);
             table.dxgk_ddi_reset_device = Some(dxgk_ddi_reset_device);
             table.dxgk_ddi_unload = Some(dxgk_ddi_unload);
@@ -651,7 +809,22 @@ impl DriverInitializationData {
             table.dxgk_ddi_reset_from_timeout = Some(dxgk_ddi_reset_from_timeout);
             table.dxgk_ddi_restart_from_timeout = Some(dxgk_ddi_restart_from_timeout);
             table.dxgk_ddi_escape = Some(dxgk_ddi_escape);
+            table.dxgk_ddi_recommend_functional_vid_pn = Some(dxgk_ddi_recommend_functional_vid_pn);
+            table.dxgk_ddi_is_supported_vid_pn = Some(dxgk_ddi_is_supported_vid_pn);
+            table.dxgk_ddi_recommend_monitor_modes = Some(dxgk_ddi_recommend_monitor_modes);
+            table.dxgk_ddi_enum_vid_pn_cofunc_modality = Some(dxgk_ddi_enum_vid_pn_cofunc_modality);
+            table.dxgk_ddi_set_vid_pn_source_address = Some(dxgk_ddi_set_vid_pn_source_address);
+            table.dxgk_ddi_set_vid_pn_source_visibility =
+                Some(dxgk_ddi_set_vid_pn_source_visibility);
+            table.dxgk_ddi_commit_vid_pn = Some(dxgk_ddi_commit_vid_pn);
+            table.dxgk_ddi_update_active_vid_pn_present_path =
+                Some(dxgk_ddi_update_active_vid_pn_present_path);
+            table.dxgk_ddi_get_scan_line = Some(dxgk_ddi_get_scan_line);
             table.dxgk_ddi_control_interrupt = Some(dxgk_ddi_control_interrupt);
+            table.dxgk_ddi_control_interrupt2 = Some(dxgk_ddi_control_interrupt2);
+            table.dxgk_ddi_set_vid_pn_source_address_mpo3 =
+                Some(dxgk_ddi_set_vid_pn_source_address_mpo3);
+            table.dxgk_ddi_control_interrupt3 = Some(dxgk_ddi_control_interrupt3);
             table.dxgk_ddi_destroy_device = Some(dxgk_ddi_destroy_device);
             table.dxgk_ddi_open_allocation = Some(dxgk_ddi_open_allocation);
             table.dxgk_ddi_create_context = Some(dxgk_ddi_create_context);
@@ -850,6 +1023,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.adapter = GpuAdapter::new_added();
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
+        c.display.init_zeroed();
         *miniport_device_context = raw;
     }
     NtStatus::SUCCESS.raw()
@@ -985,8 +1159,208 @@ unsafe extern "system" fn dxgk_ddi_query_child_status(
     if miniport_device_context.is_null() || child_status.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    unsafe { (*child_status).value = 0 };
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let uid = unsafe { (*child_status).child_uid };
+    let connected = ctx
+        .display
+        .heads
+        .iter()
+        .any(|h| h.target_uid == uid && h.connected);
+    unsafe { (*child_status).value = u8::from(connected) };
     NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_query_device_descriptor(
+    miniport_device_context: Pvoid,
+    _child_uid: u32,
+    descriptor: *mut DxgkDeviceDescriptor,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || descriptor.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let desc = unsafe { &*descriptor };
+    if desc.descriptor_buffer.is_null() || desc.descriptor_length == 0 {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            desc.descriptor_buffer.cast::<u8>(),
+            desc.descriptor_length as usize,
+        )
+    };
+    match ctx.display.read_edid(desc.descriptor_offset as usize, out) {
+        Ok(_) => NtStatus::SUCCESS.raw(),
+        Err(e) => NtStatus::from_nv_status(e).raw(),
+    }
+}
+
+unsafe extern "system" fn dxgk_ddi_recommend_functional_vid_pn(
+    miniport_device_context: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_is_supported_vid_pn(
+    miniport_device_context: Pvoid,
+    args: *mut DxgkArgIsSupportedVidPn,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { (*args).is_vid_pn_supported = 1 };
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_recommend_monitor_modes(
+    miniport_device_context: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_enum_vid_pn_cofunc_modality(
+    miniport_device_context: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
+    miniport_device_context: Pvoid,
+    args: *const DxgkArgSetVidPnSourceAddress,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args };
+    NtStatus::from_nv_status(ctx.display.flip_primary(
+        arg.vid_pn_source_id,
+        arg.primary_segment,
+        arg.primary_address,
+        1,
+        Some(&mut ctx.bar0_map),
+    ))
+    .raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address_mpo3(
+    miniport_device_context: Pvoid,
+    args: *mut DxgkArgSetVidPnSourceAddressMpo3,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args };
+    NtStatus::from_nv_status(ctx.display.flip_primary(
+        arg.vid_pn_source_id,
+        2,
+        0,
+        arg.plane_count,
+        Some(&mut ctx.bar0_map),
+    ))
+    .raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_visibility(
+    miniport_device_context: Pvoid,
+    args: *const DxgkArgSetVidPnSourceVisibility,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args };
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    NtStatus::from_nv_status(
+        ctx.display
+            .set_visibility(arg.vid_pn_source_id, arg.visible != 0),
+    )
+    .raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
+    miniport_device_context: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_update_active_vid_pn_present_path(
+    miniport_device_context: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_get_scan_line(
+    miniport_device_context: Pvoid,
+    args: *mut DxgkArgGetScanLine,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &mut *args };
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    match ctx.display.get_scanline(arg.vid_pn_target_id) {
+        Ok((sl, vb)) => {
+            arg.scan_line = sl;
+            arg.in_vertical_blank = u8::from(vb);
+            NtStatus::SUCCESS.raw()
+        }
+        Err(e) => NtStatus::from_nv_status(e).raw(),
+    }
+}
+
+unsafe extern "system" fn dxgk_ddi_control_interrupt2(
+    miniport_device_context: Pvoid,
+    args: *const DxgkArgControlInterrupt2,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args };
+    let enable = arg.interrupt_state != 0;
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let _ = ctx.display.control_vsync(0, enable);
+    NtStatus::from_nv_status(ctx.wddm_state.control_interrupt(arg.interrupt_type, enable)).raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_control_interrupt3(
+    miniport_device_context: Pvoid,
+    args: *const DxgkArgControlInterrupt3,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args };
+    let enable = arg.interrupt_state != 0;
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let _ = ctx.display.control_vsync(arg.vid_pn_source_id, enable);
+    NtStatus::from_nv_status(ctx.wddm_state.control_interrupt(arg.interrupt_type, enable)).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(

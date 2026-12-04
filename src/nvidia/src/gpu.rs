@@ -3,6 +3,7 @@
 
 pub mod ada_tensor_unlock;
 pub mod chip_arch;
+pub mod display;
 pub mod fan_cooler;
 pub mod fsp;
 pub mod ga10x_gsp;

@@ -4,7 +4,13 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 10 Complete; Waves 8–13 Push In Progress)
+## 0. Latest Status (2026-12-03 — REA Wave 11 Complete; Waves 8–13 Push In Progress)
+
+- **REA Wave 11 (WDDM VidPn Display Engine, MPO3, DCB/EDID, DP-AUX, VRR/G-SYNC & HDCP) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `72,704` bytes, SHA-256 `0ed3e2175daf48ec23aa3832364e52213dd2f910a387dabc536a81b7778c0dad`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `36/36` Rust tests + `7/7` PE gate self-tests):**
+  - **REA VidPn/Display/MPO3/VSync DDI table (`analysis/closed-driver-621/wddm-vidpn-display.md`, `[A]`):** Verified and wired **13** additional `DRIVER_INITIALIZATION_DATA` callbacks (`QueryDeviceDescriptor` `+0x050`, `RecommendFunctionalVidPn` `+0x120`, `IsSupportedVidPn` `+0x128`, `RecommendMonitorModes` `+0x130`, `EnumVidPnCofuncModality` `+0x138`, `SetVidPnSourceAddress` `+0x140` `_KTEXT`, `SetVidPnSourceVisibility` `+0x148`, `CommitVidPn` `+0x150`, `UpdateActiveVidPnPresentPath` `+0x158`, `GetScanLine` `+0x170`, `ControlInterrupt2` `+0x2a8`, `SetVidPnSourceAddressWithMultiPlaneOverlay3` `+0x348` `_KTEXT`, `ControlInterrupt3` `+0x4c8`) — bringing total compile-time `offset_of!`-proven WDDM 3.3 DDIs to **53**.
+  - **Pure `#![forbid(unsafe_code)]` display subsystem (`src/nvidia/src/gpu/display/{mod.rs,dcb.rs,dp_aux.rs,vrr_gsync.rs,hdcp.rs}`):** Ported VBIOS DCB 4.x parser, checksummed 4K EDID 1.4 generator/validator, DisplayPort AUX 16B DPCD read/write + CR/EQ link training, per-head VRR/G-SYNC `headVrrRelease`, HDCP 1.x/2.2 controller, and 4-head `DisplayEngine` with offline multi-monitor 4K 240Hz VRR + MPO3 flip test (`[V]`).
+
+### Previous Milestone (2026-12-03 — REA Wave 10, `60124eb`)
 
 - **REA Wave 10 (Complete `0x0100_xxxx` KMD & `0x0200_xxxx` Common Escapes + Full CUDA/NVML/NVAPI RM Controls) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `69,632` bytes, SHA-256 `b135713804067200cdfbb9c02217463b7baca36eb2b1dbfc1b12c0043215f0ba`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `35/35` Rust tests + `7/7` PE gate self-tests):**
   - **REA KMD & Common escape catalog (`analysis/closed-driver-621/kmd-escapes-0100.md`, `[A]`):** Disassembled and verified `20` `nvcuda64.dll` escapes, `4` `nvml.dll` escapes, and `49` `nvapi64_impl.dll` escapes (`0x01000012` `0x54` B, `0x01000077` `0x3c` B, `0x0100013e..0x0100016d`, `0x01000176/177/17b`, `0x0200001e`, `0x02000026` `0xdc` B).
