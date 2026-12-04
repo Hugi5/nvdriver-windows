@@ -6,6 +6,7 @@ pub mod fsp;
 pub mod gsp_boot;
 pub mod gsp_image;
 pub mod gsp_rpc;
+pub mod gsp_transport;
 
 use chip_arch::{ArchFamily, BootId, NV_PMC_BOOT_0, NV_PMC_BOOT_42};
 use gsp_boot::{driver_store_gsp_filename, GspAbiVersion, DEFAULT_GSP_ABI};

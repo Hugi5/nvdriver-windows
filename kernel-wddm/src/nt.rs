@@ -14,6 +14,11 @@ pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
 pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_NOCACHE: u32 = 0x200;
 
+/// Windows `MEMORY_CACHING_TYPE` enum values for `MmAllocateContiguousMemorySpecifyCache`.
+pub const MM_NON_CACHED: u32 = 0;
+pub const MM_CACHED: u32 = 1;
+pub const MM_WRITE_COMBINED: u32 = 2;
+
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 pub const GENERIC_READ: u32 = 0x8000_0000;
@@ -203,6 +208,21 @@ unsafe extern "system" {
 
     pub fn MmMapIoSpaceEx(physical_address: u64, number_of_bytes: usize, protect: u32) -> Pvoid;
     pub fn MmUnmapIoSpace(base_address: Pvoid, number_of_bytes: usize);
+
+    pub fn MmAllocateContiguousMemorySpecifyCache(
+        number_of_bytes: usize,
+        lowest_acceptable_address: u64,
+        highest_acceptable_address: u64,
+        boundary_address_multiple: u64,
+        cache_type: u32,
+    ) -> Pvoid;
+    pub fn MmFreeContiguousMemory(base_address: Pvoid);
+    pub fn MmFreeContiguousMemorySpecifyCache(
+        base_address: Pvoid,
+        number_of_bytes: usize,
+        cache_type: u32,
+    );
+    pub fn MmGetPhysicalAddress(base_address: Pvoid) -> u64;
 
     pub fn IoGetDeviceObjectPointer(
         object_name: *const UnicodeString,

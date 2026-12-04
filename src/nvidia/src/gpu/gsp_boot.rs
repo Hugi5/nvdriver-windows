@@ -17,6 +17,8 @@ pub const GSP_FW_WPR_META_FLAG_MULTI_GPU_NVLE: u8 = 1 << 3;
 pub const DEFAULT_VGA_WORKSPACE_SIZE: u64 = 0x10_0000;
 pub const GH100_VGA_WORKSPACE_SIZE: u64 = 0x2_0000;
 pub const WPR2_META_GUARD_SIZE: u64 = 0x10_0000;
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
+pub const GB20X_PMU_RESERVED: u64 = 0x192_0000;
 
 /// Returns the Windows DriverStore GSP firmware filename (`%13%\gsp_*.bin`) required for
 /// `family`, or `None` for pre-GSP architectures (Maxwell, Pascal, Volta).
@@ -264,6 +266,247 @@ pub const fn calculate_wpr_heap_size(
         cap_bytes
     } else {
         raw
+    }
+}
+
+/// One physically contiguous run of 4 KiB pages backing part of a linear buffer (`PageRun`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRun {
+    /// Device/physical address of this run's first byte (4 KiB aligned).
+    pub dma: u64,
+    /// Length in bytes (multiple of 4 KiB).
+    pub bytes: u64,
+}
+
+impl PageRun {
+    pub const fn new(dma: u64, bytes: u64) -> Self {
+        Self { dma, bytes }
+    }
+}
+
+pub fn page_run_bytes(runs: &[PageRun]) -> u64 {
+    runs.iter()
+        .fold(0u64, |total, run| total.saturating_add(run.bytes))
+}
+
+pub fn page_run_address(runs: &[PageRun], page: u64) -> Option<u64> {
+    let byte = page.checked_mul(0x1000)?;
+    let mut base = 0u64;
+    for run in runs {
+        if (run.dma & 0xfff) != 0 || (run.bytes & 0xfff) != 0 {
+            return None;
+        }
+        let end = base.checked_add(run.bytes)?;
+        if byte < end {
+            return run.dma.checked_add(byte - base);
+        }
+        base = end;
+    }
+    None
+}
+
+/// 3-level Radix3 page-table geometry matching `_nv041234rm` (`kgspCreateRadix3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspRadix3Layout {
+    pub num_pages: u64,
+    pub lvl0_pages: u64,
+    pub lvl1_pages: u64,
+    pub lvl2_pages: u64,
+    pub pt_bytes: u64,
+}
+
+impl GspRadix3Layout {
+    pub const fn compute(size_bytes: u64) -> Option<Self> {
+        if size_bytes == 0 {
+            return None;
+        }
+        let num_pages = match size_bytes.checked_add(0xfff) {
+            Some(n) => n >> 12,
+            None => return None,
+        };
+        let last = num_pages - 1;
+        let lvl0_pages = (last >> 27) + 1;
+        if lvl0_pages != 1 {
+            return None;
+        }
+        let lvl1_pages = (last >> 18) + 1;
+        let lvl2_pages = (last >> 9) + 1;
+        let pt_bytes = (lvl0_pages + lvl1_pages + lvl2_pages) * 0x1000;
+        Some(Self {
+            num_pages,
+            lvl0_pages,
+            lvl1_pages,
+            lvl2_pages,
+            pt_bytes,
+        })
+    }
+
+    pub const fn lvl1_offset(&self) -> u64 {
+        self.lvl0_pages * 0x1000
+    }
+
+    pub const fn lvl2_offset(&self) -> u64 {
+        (self.lvl0_pages + self.lvl1_pages) * 0x1000
+    }
+
+    pub const fn data_offset(&self) -> u64 {
+        self.pt_bytes
+    }
+
+    pub const fn total_bytes(&self) -> u64 {
+        self.pt_bytes + self.num_pages * 0x1000
+    }
+
+    pub const fn level_offset(&self, level: usize) -> u64 {
+        match level {
+            0 => 0,
+            1 => self.lvl1_offset(),
+            _ => self.lvl2_offset(),
+        }
+    }
+
+    pub const fn level_pages(&self, level: usize) -> u64 {
+        match level {
+            0 => self.lvl0_pages,
+            1 => self.lvl1_pages,
+            _ => self.lvl2_pages,
+        }
+    }
+
+    /// Fills one 4 KiB page-table page from `pte_base_dma` (levels 0..1) and `data_runs` (level 2).
+    pub fn pte_page_paged(
+        &self,
+        level: usize,
+        page: u64,
+        pte_base_dma: u64,
+        data_runs: &[PageRun],
+        out: &mut [u8],
+    ) -> Option<()> {
+        if level > 2 || out.len() != 0x1000 || (pte_base_dma & 0xfff) != 0 {
+            return None;
+        }
+        if page >= self.level_pages(level) {
+            return None;
+        }
+        let (words, _) = out.as_chunks_mut::<8>();
+        for word in words {
+            *word = core::hint::black_box(0u64).to_le_bytes();
+        }
+        let (first, count, next_offset) = if level == 2 {
+            let first = page * 512;
+            let count = self.num_pages.saturating_sub(first).min(512);
+            (first, count, self.data_offset())
+        } else {
+            let first = page * 512;
+            let count = self.level_pages(level + 1).saturating_sub(first).min(512);
+            (first, count, self.level_offset(level + 1))
+        };
+        for i in 0..count {
+            let addr = if level == 2 {
+                page_run_address(data_runs, first + i)?
+            } else {
+                pte_base_dma
+                    .checked_add(next_offset)?
+                    .checked_add((first + i) * 0x1000)?
+            };
+            let at = (i as usize) * 8;
+            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        Some(())
+    }
+
+    /// Fills all 3 page-table levels (`out.len() == self.pt_bytes`) for `data_runs`.
+    pub fn build_page_tables(
+        &self,
+        out: &mut [u8],
+        pte_base_dma: u64,
+        data_runs: &[PageRun],
+    ) -> Option<()> {
+        if (out.len() as u64) != self.pt_bytes || (pte_base_dma & 0xfff) != 0 {
+            return None;
+        }
+        if page_run_bytes(data_runs) < self.num_pages.checked_mul(0x1000)? {
+            return None;
+        }
+        for level in 0..3usize {
+            let pages = self.level_pages(level);
+            let table = self.level_offset(level);
+            for page in 0..pages {
+                let at = (table + page * 0x1000) as usize;
+                self.pte_page_paged(
+                    level,
+                    page,
+                    pte_base_dma,
+                    data_runs,
+                    &mut out[at..at + 0x1000],
+                )?;
+            }
+        }
+        Some(())
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibosMemoryRegionKind {
+    None = 0,
+    Contiguous = 1,
+    Radix3 = 2,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibosMemoryRegionLoc {
+    None = 0,
+    Sysmem = 1,
+    Fb = 2,
+}
+
+/// 32-byte `LibosMemoryRegionInitArgument` passed to GSP LIBOS at boot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibosMemoryRegionInitArgument {
+    pub id8: u64,
+    pub pa: u64,
+    pub size: u64,
+    pub kind: u8,
+    pub loc: u8,
+    pub reserved: [u8; 6],
+}
+
+const _: () = assert!(core::mem::size_of::<LibosMemoryRegionInitArgument>() == 32);
+
+pub const fn encode_libos_id8(tag: &[u8]) -> u64 {
+    let mut id8 = 0u64;
+    let mut i = 0usize;
+    let limit = if tag.len() < 8 { tag.len() } else { 8 };
+    while i < limit {
+        let b = tag[i];
+        if b == 0 {
+            break;
+        }
+        id8 = (id8 << 8) | (b as u64);
+        i += 1;
+    }
+    id8
+}
+
+impl LibosMemoryRegionInitArgument {
+    pub const fn new(
+        tag: [u8; 8],
+        pa: u64,
+        size: u64,
+        kind: LibosMemoryRegionKind,
+        loc: LibosMemoryRegionLoc,
+    ) -> Self {
+        Self {
+            id8: encode_libos_id8(&tag),
+            pa,
+            size,
+            kind: kind as u8,
+            loc: loc as u8,
+            reserved: [0; 6],
+        }
     }
 }
 

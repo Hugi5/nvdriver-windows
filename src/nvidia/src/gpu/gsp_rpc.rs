@@ -197,6 +197,7 @@ pub enum Error {
     BadLength,
     BadChecksum,
     StaleMessage,
+    QueueFull,
 }
 
 /// Exact 32-byte `rpc_message_header_v`.
@@ -465,6 +466,543 @@ pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeade
         rpc,
         &frame[hdr_bytes + RPC_HEADER_BYTES..total],
     ))
+}
+
+/// Ring-buffer page arithmetic for one GSP-RM command or status queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueRing {
+    pub pages: u32,
+    pub read_ptr: u32,
+    pub write_ptr: u32,
+}
+
+impl QueueRing {
+    pub const fn new(pages: u32) -> Self {
+        Self {
+            pages,
+            read_ptr: 0,
+            write_ptr: 0,
+        }
+    }
+
+    pub const fn free_pages(&self) -> u32 {
+        if self.pages <= 1 {
+            return 0;
+        }
+        let w = self.write_ptr % self.pages;
+        let r = self.read_ptr % self.pages;
+        let used = if w >= r { w - r } else { self.pages - r + w };
+        self.pages - 1 - used
+    }
+
+    pub fn reserve(&mut self, elem_pages: u32) -> Result<u32, Error> {
+        if elem_pages == 0 || elem_pages > self.free_pages() {
+            return Err(Error::QueueFull);
+        }
+        let start = self.write_ptr % self.pages;
+        self.write_ptr = ((start as u64 + elem_pages as u64) % self.pages as u64) as u32;
+        Ok(start)
+    }
+
+    pub fn consume(&mut self, elem_pages: u32) {
+        if self.pages != 0 {
+            let r = self.read_ptr % self.pages;
+            self.read_ptr = ((r as u64 + elem_pages as u64) % self.pages as u64) as u32;
+        }
+    }
+}
+
+fn zero_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+}
+
+fn copy_slice(dst: &mut [u8], src: &[u8]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = core::hint::black_box(s);
+    }
+}
+
+fn rd_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+fn rd_u64(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
+fn wr_u32(out: &mut [u8], off: usize, v: u32) {
+    let b = v.to_le_bytes();
+    out[off..off + 4].copy_from_slice(&b);
+}
+
+fn wr_u64(out: &mut [u8], off: usize, v: u64) {
+    let b = v.to_le_bytes();
+    out[off..off + 8].copy_from_slice(&b);
+}
+
+/// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).
+pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
+
+/// Exact wire layout of `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes, ported from `nvdriver`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GspSystemInfo {
+    pub gpu_phys_addr: u64,
+    pub gpu_phys_fb_addr: u64,
+    pub gpu_phys_inst_addr: u64,
+    pub gpu_phys_io_addr: u64,
+    pub nv_domain_bus_device_func: u64,
+    pub sim_access_buf_phys_addr: u64,
+    pub notify_op_shared_surf_addr: u64,
+    pub pcie_power_control_value: u64,
+    pub pcie_config_bdf: u64,
+    pub os_tick_freq: u64,
+    pub max_user_va: u64,
+    pub pci_vendor_device_id: u32,
+    pub pci_sub_id: u32,
+    pub pci_rev_id: u32,
+    pub pcie_power_control_present: u32,
+    pub is_passthru: bool,
+    pub chip_flags: u32,
+    pub pci_domain: u16,
+    pub gsp_log_timestamp_freq: u64,
+    pub os_wall_clock_ns: u64,
+}
+
+impl GspSystemInfo {
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        zero_slice(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
+        wr_u64(out, 0x00, self.gpu_phys_addr);
+        wr_u64(out, 0x08, self.gpu_phys_fb_addr);
+        wr_u64(out, 0x10, self.gpu_phys_inst_addr);
+        wr_u64(out, 0x18, self.gpu_phys_io_addr);
+        wr_u64(out, 0x20, self.nv_domain_bus_device_func);
+        wr_u64(out, 0x28, self.sim_access_buf_phys_addr);
+        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
+        wr_u64(out, 0x38, self.pcie_power_control_value);
+        wr_u64(out, 0x40, self.pcie_config_bdf);
+        wr_u64(out, 0x48, self.os_tick_freq);
+        wr_u32(out, 0x50, self.max_user_va as u32);
+        wr_u32(out, 0x54, (self.max_user_va >> 32) as u32);
+        wr_u32(out, 0x58, self.pci_vendor_device_id);
+        wr_u32(out, 0x5c, self.pci_sub_id);
+        wr_u32(out, 0x60, self.pci_rev_id);
+        wr_u32(out, 0x64, self.pcie_power_control_present);
+        out[0x68] = u8::from(self.is_passthru);
+        wr_u32(out, 0x344, self.chip_flags);
+        let dom = self.pci_domain.to_le_bytes();
+        out[0x348] = dom[0];
+        out[0x349] = dom[1];
+        wr_u64(out, 0x350, self.gsp_log_timestamp_freq);
+        wr_u64(out, 0x398, self.os_wall_clock_ns);
+        Ok(GSP_SET_SYSTEM_INFO_BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < GSP_SET_SYSTEM_INFO_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            gpu_phys_addr: rd_u64(bytes, 0x00),
+            gpu_phys_fb_addr: rd_u64(bytes, 0x08),
+            gpu_phys_inst_addr: rd_u64(bytes, 0x10),
+            gpu_phys_io_addr: rd_u64(bytes, 0x18),
+            nv_domain_bus_device_func: rd_u64(bytes, 0x20),
+            sim_access_buf_phys_addr: rd_u64(bytes, 0x28),
+            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
+            pcie_power_control_value: rd_u64(bytes, 0x38),
+            pcie_config_bdf: rd_u64(bytes, 0x40),
+            os_tick_freq: rd_u64(bytes, 0x48),
+            max_user_va: u64::from(rd_u32(bytes, 0x50)) | (u64::from(rd_u32(bytes, 0x54)) << 32),
+            pci_vendor_device_id: rd_u32(bytes, 0x58),
+            pci_sub_id: rd_u32(bytes, 0x5c),
+            pci_rev_id: rd_u32(bytes, 0x60),
+            pcie_power_control_present: rd_u32(bytes, 0x64),
+            is_passthru: bytes[0x68] != 0,
+            chip_flags: rd_u32(bytes, 0x344),
+            pci_domain: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
+            gsp_log_timestamp_freq: rd_u64(bytes, 0x350),
+            os_wall_clock_ns: rd_u64(bytes, 0x398),
+        })
+    }
+}
+
+/// Core `GspStaticConfigInfo` subset returned by `GET_GSP_STATIC_INFO` (`0x41`).
+pub const GSP_STATIC_CONFIG_INFO_BYTES: usize = 0x80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspStaticConfigInfo {
+    pub fb_length: u64,
+    pub bar1_pde_base: u64,
+    pub bar2_pde_base: u64,
+    pub vmmu_segment_size: u64,
+    pub internal_client: u32,
+    pub internal_device: u32,
+    pub internal_subdevice: u32,
+    pub sm_count: u32,
+    pub gpu_name: [u8; 64],
+}
+
+impl Default for GspStaticConfigInfo {
+    fn default() -> Self {
+        Self {
+            fb_length: 0,
+            bar1_pde_base: 0,
+            bar2_pde_base: 0,
+            vmmu_segment_size: 0,
+            internal_client: 0,
+            internal_device: 0,
+            internal_subdevice: 0,
+            sm_count: 0,
+            gpu_name: [0u8; 64],
+        }
+    }
+}
+
+impl GspStaticConfigInfo {
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < GSP_STATIC_CONFIG_INFO_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        zero_slice(&mut out[..GSP_STATIC_CONFIG_INFO_BYTES]);
+        wr_u64(out, 0x00, self.fb_length);
+        wr_u64(out, 0x08, self.bar1_pde_base);
+        wr_u64(out, 0x10, self.bar2_pde_base);
+        wr_u64(out, 0x18, self.vmmu_segment_size);
+        wr_u32(out, 0x20, self.internal_client);
+        wr_u32(out, 0x24, self.internal_device);
+        wr_u32(out, 0x28, self.internal_subdevice);
+        wr_u32(out, 0x2c, self.sm_count);
+        copy_slice(&mut out[0x40..0x80], &self.gpu_name);
+        Ok(GSP_STATIC_CONFIG_INFO_BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < GSP_STATIC_CONFIG_INFO_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        let mut gpu_name = [0u8; 64];
+        copy_slice(&mut gpu_name, &bytes[0x40..0x80]);
+        Ok(Self {
+            fb_length: rd_u64(bytes, 0x00),
+            bar1_pde_base: rd_u64(bytes, 0x08),
+            bar2_pde_base: rd_u64(bytes, 0x10),
+            vmmu_segment_size: rd_u64(bytes, 0x18),
+            internal_client: rd_u32(bytes, 0x20),
+            internal_device: rd_u32(bytes, 0x24),
+            internal_subdevice: rd_u32(bytes, 0x28),
+            sm_count: rd_u32(bytes, 0x2c),
+            gpu_name,
+        })
+    }
+}
+
+/// `PACKED_REGISTRY_ENTRY` value type (`1=DWORD, 2=BINARY, 3=STRING`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryEntryType {
+    None = 0,
+    Dword = 1,
+    Binary = 2,
+    String = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryValue<'a> {
+    Dword(u32),
+    Binary(&'a [u8]),
+    String(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryEntry<'a> {
+    pub name: &'a str,
+    pub value: RegistryValue<'a>,
+}
+
+pub fn packed_registry_size(entries: &[RegistryEntry<'_>]) -> Result<usize, Error> {
+    let mut total = 8usize
+        .checked_add(entries.len().checked_mul(16).ok_or(Error::BadLength)?)
+        .ok_or(Error::BadLength)?;
+    for entry in entries {
+        total = total
+            .checked_add(entry.name.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::BadLength)?;
+        match entry.value {
+            RegistryValue::Dword(_) => {}
+            RegistryValue::Binary(b) | RegistryValue::String(b) => {
+                total = total.checked_add(b.len()).ok_or(Error::BadLength)?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+pub fn encode_packed_registry(
+    entries: &[RegistryEntry<'_>],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let total = packed_registry_size(entries)?;
+    if out.len() < total {
+        return Err(Error::BufferTooSmall);
+    }
+    zero_slice(&mut out[..total]);
+    wr_u32(out, 0x00, total as u32);
+    wr_u32(out, 0x04, entries.len() as u32);
+    let mut data_off = 8 + entries.len() * 16;
+    for (idx, entry) in entries.iter().enumerate() {
+        let eoff = 8 + idx * 16;
+        let name_bytes = entry.name.as_bytes();
+        wr_u32(out, eoff, data_off as u32);
+        copy_slice(&mut out[data_off..data_off + name_bytes.len()], name_bytes);
+        out[data_off + name_bytes.len()] = 0;
+        data_off += name_bytes.len() + 1;
+        match entry.value {
+            RegistryValue::Dword(v) => {
+                out[eoff + 4] = RegistryEntryType::Dword as u8;
+                wr_u32(out, eoff + 8, v);
+                wr_u32(out, eoff + 12, 4);
+            }
+            RegistryValue::Binary(b) => {
+                out[eoff + 4] = RegistryEntryType::Binary as u8;
+                if !b.is_empty() {
+                    wr_u32(out, eoff + 8, data_off as u32);
+                    wr_u32(out, eoff + 12, b.len() as u32);
+                    copy_slice(&mut out[data_off..data_off + b.len()], b);
+                    data_off += b.len();
+                }
+            }
+            RegistryValue::String(s) => {
+                out[eoff + 4] = RegistryEntryType::String as u8;
+                if !s.is_empty() {
+                    wr_u32(out, eoff + 8, data_off as u32);
+                    wr_u32(out, eoff + 12, s.len() as u32);
+                    copy_slice(&mut out[data_off..data_off + s.len()], s);
+                    data_off += s.len();
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Feature-unlock registry configuration carried over from `nvdriver`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspUnlockRegistryConfig {
+    pub enable_resizable_bar: bool,
+    pub enable_dyn_bar1_p2p: bool,
+    pub unpriv_profiling: bool,
+    pub disable_ecc: bool,
+}
+
+impl Default for GspUnlockRegistryConfig {
+    fn default() -> Self {
+        Self {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: false,
+        }
+    }
+}
+
+pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Result<usize, Error> {
+    let mut entries = [RegistryEntry {
+        name: "",
+        value: RegistryValue::Dword(0),
+    }; 6];
+    let mut n = 0usize;
+    if cfg.enable_resizable_bar {
+        entries[n] = RegistryEntry {
+            name: "EnableResizableBar",
+            value: RegistryValue::Dword(1),
+        };
+        n += 1;
+    }
+    if cfg.enable_dyn_bar1_p2p {
+        entries[n] = RegistryEntry {
+            name: "RMDynBar1P2PEnable",
+            value: RegistryValue::Dword(1),
+        };
+        n += 1;
+        entries[n] = RegistryEntry {
+            name: "RMDisableFeatureDisablement",
+            value: RegistryValue::Dword(1),
+        };
+        n += 1;
+        entries[n] = RegistryEntry {
+            name: "RMForceP2PType",
+            value: RegistryValue::Dword(2),
+        };
+        n += 1;
+    }
+    if cfg.unpriv_profiling {
+        entries[n] = RegistryEntry {
+            name: "RMRestrictProfilingToAdminUsers",
+            value: RegistryValue::Dword(0),
+        };
+        n += 1;
+    }
+    if cfg.disable_ecc {
+        entries[n] = RegistryEntry {
+            name: "RMEnableEcc",
+            value: RegistryValue::Dword(0),
+        };
+        n += 1;
+    }
+    encode_packed_registry(&entries[..n], out)
+}
+
+/// Multi-page `CONTINUATION_RECORD` (`0x47`) fragmentation iterator matching `_nv013893rm`.
+#[derive(Clone, Copy, Debug)]
+pub struct ContinuationSplitter<'a> {
+    function: u32,
+    gfid: u32,
+    next_seq: u32,
+    max_rpc_bytes: usize,
+    payload: &'a [u8],
+    offset: usize,
+    sent_primary: bool,
+}
+
+impl<'a> ContinuationSplitter<'a> {
+    pub fn new(
+        function: u32,
+        payload: &'a [u8],
+        start_seq: u32,
+        gfid: u32,
+        max_rpc_bytes: usize,
+    ) -> Result<Self, Error> {
+        if max_rpc_bytes <= RPC_HEADER_BYTES || max_rpc_bytes > RPC_MAX_LENGTH_620 {
+            return Err(Error::BadLength);
+        }
+        Ok(Self {
+            function,
+            gfid,
+            next_seq: start_seq,
+            max_rpc_bytes,
+            payload,
+            offset: 0,
+            sent_primary: false,
+        })
+    }
+
+    pub fn packet_count(&self) -> usize {
+        let max_body = self.max_rpc_bytes - RPC_HEADER_BYTES;
+        if self.payload.is_empty() {
+            1
+        } else {
+            self.payload.len().div_ceil(max_body)
+        }
+    }
+
+    pub fn next_chunk(&mut self) -> Option<(RpcHeader, &'a [u8])> {
+        let max_body = self.max_rpc_bytes - RPC_HEADER_BYTES;
+        if !self.sent_primary {
+            self.sent_primary = true;
+            let take = self.payload.len().min(max_body);
+            let slice = &self.payload[..take];
+            self.offset = take;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            return Some((
+                RpcHeader::request(self.function, take as u32, seq, self.gfid),
+                slice,
+            ));
+        }
+        if self.offset >= self.payload.len() {
+            return None;
+        }
+        let rem = self.payload.len() - self.offset;
+        let take = rem.min(max_body);
+        let slice = &self.payload[self.offset..self.offset + take];
+        self.offset += take;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        Some((
+            RpcHeader::request(func::CONTINUATION_RECORD, take as u32, seq, self.gfid),
+            slice,
+        ))
+    }
+}
+
+/// Multi-page `CONTINUATION_RECORD` (`0x47`) reassembler matching `_nv013893rm`.
+#[derive(Clone, Copy, Debug)]
+pub struct ContinuationAssembler {
+    expected_func: u32,
+    expected_seq: u32,
+    expected_payload_len: usize,
+    received_bytes: usize,
+    received_primary: bool,
+    primary_status: u32,
+}
+
+impl ContinuationAssembler {
+    pub const fn new(expected_func: u32, start_seq: u32, expected_payload_len: usize) -> Self {
+        Self {
+            expected_func,
+            expected_seq: start_seq,
+            expected_payload_len,
+            received_bytes: 0,
+            received_primary: false,
+            primary_status: RPC_RESULT_SENTINEL,
+        }
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.received_primary && self.received_bytes >= self.expected_payload_len
+    }
+
+    pub const fn received_bytes(&self) -> usize {
+        self.received_bytes
+    }
+
+    pub const fn primary_status(&self) -> NvStatus {
+        NvStatus(self.primary_status)
+    }
+
+    pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
+        if hdr.sequence != self.expected_seq {
+            return Err(Error::BadLength);
+        }
+        if !self.received_primary {
+            if hdr.function != self.expected_func {
+                return Err(Error::BadSignature);
+            }
+            self.received_primary = true;
+            self.primary_status = hdr.rpc_result;
+        } else if hdr.function != func::CONTINUATION_RECORD {
+            return Err(Error::BadSignature);
+        }
+        let rem = self
+            .expected_payload_len
+            .saturating_sub(self.received_bytes);
+        let take = payload.len().min(rem);
+        if self.received_bytes + take > out.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        copy_slice(
+            &mut out[self.received_bytes..self.received_bytes + take],
+            &payload[..take],
+        );
+        self.received_bytes += take;
+        self.expected_seq = self.expected_seq.wrapping_add(1);
+        Ok(self.is_complete())
+    }
 }
 
 #[cfg(test)]

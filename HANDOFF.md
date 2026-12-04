@@ -4,7 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 3 Complete + Repo Governance Merged)
+## 0. Latest Status (2026-12-03 — REA Wave 4 Complete)
+
+- **REA Wave 4 (Windows Coherent DMA, R620 GSP-RM Transport & `GB202` End-to-End Boot Pipeline) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `12,800` bytes, SHA-256 `4432f1938ea540e4b5cd4b66a0f245901f6e5bef2b433ebcce38d7c6b38b47de`, `largest_stack: 120`, `simd_instructions: 0`, `15/15` Rust tests + `7/7` PE gate self-tests):**
+  - **Windows coherent DMA allocator (`kernel-wddm/src/dma.rs`, `kernel-wddm/src/nt.rs`, `kernel-wddm/defs/ntoskrnl.def`):** Added `DmaAllocation` RAII wrapper over `MmAllocateContiguousMemorySpecifyCache`, `MmGetPhysicalAddress`, and `MmFreeContiguousMemorySpecifyCache` (all verified present in `621.47` `nvlddmkm.sys` static imports), with `PageRun` interop and volatile zero-fill (zero SIMD/CRT emissions).
+  - **R620 GSP-RM transport & Radix3 builder (`src/nvidia/src/gpu/gsp_transport.rs`, `gsp_rpc.rs`, `gsp_boot.rs`):** Ported `QueueRing`, `RingIndices`, `ContinuationSplitter`/`ContinuationAssembler` (`0x47`), `GspSystemInfo` (`0x3a8` B), `GspStaticConfigInfo`, `GspUnlockRegistryConfig`/`pack_unlock_registry`, `GspRadix3Layout`/`PageRun`/`LibosMemoryRegionInitArgument`, and `boot_gb202_fsp_and_gsp_rm`.
+  - **Offline end-to-end `GB202` fake-GSP boot test (`[V]`):** Proves 32 GiB RTX 5090 (`0x1b2`) executes `ELF64 parse + Radix3 + WPR2 -> FSP CoT -> GSP release -> GSP_SET_SYSTEM_INFO -> SET_REGISTRY (unlocks) -> GSP_INIT_DONE -> GET_GSP_STATIC_INFO -> GSP_INIT_POST_OBJGPU -> BootPhase::Ready` on synthetic ELF and real external `621.47` `gsp_ga10x.bin`.
+
+### Previous Milestone (2026-12-03 — REA Wave 3 + Repo Governance Merged, `e4c2cce`)
 
 - **Integrated `origin/main` governance, templates, GPU Support Matrix README, and Windows docs (`18977ef`, `576a066`, `89606a7`) with local Bootstrap + REA Waves 1–3 (`c58343f`..`2d7d800`).**
 - **REA Wave 3 (`2d7d800` — `\Device\NvAdminDevice` `MajorFunction` hook-and-chain IRP dispatch, `DriverCaps`/`QuerySegment4`, `gsp_image` ELF64 parser verified against real `621.47` `gsp_ga10x.bin`, and `GB202` FSP Chain-of-Trust booter) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `12,800` bytes, SHA-256 `0dca6a106c71c54ba537d75056b76a97cbb74817e3b2f0818267b267e87d1218`, `ntoskrnl.exe` only (17 imports), `largest_stack: 120`, `simd_instructions: 0`, `13/13` Rust tests + `7/7` PE gate self-tests):**
