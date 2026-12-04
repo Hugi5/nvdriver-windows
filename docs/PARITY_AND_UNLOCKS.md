@@ -40,8 +40,8 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 | `nv-win-abi` wire/WDDM/Escape codecs | **Wave 6** | `[A][V]` | Exact `0x608` B WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`0x11007`), `0x30` B `NvlEscapeHeader` (`+0x2c` status), `12` B `NvAdminIoctlHeader`, all 18 RM `0x0500_xxxx` + `0x01000001` codecs |
 | `nv-win-core` chip identity, PCI admission & R620 GSP-RM (`GB202`) | **Wave 6** | `[A][V]` | Maxwell–Rubin + CMP PCI table, `gsp_rpc`, `gsp_boot` WPR2 + Radix3, `gsp_image` ELF64, `fsp` CoT booter, `gsp_transport` offline `GB202` fake-GSP boot (`[V]`) |
 | `nv-win-core` RM server & core `NV0000`/`NV0080`/`NV2080` controls | **Wave 6** | `[A][V]` | All 18 RM escapes + core CUDA/NVML controls with ReBAR, unlocked P2P, unlimited NVENC, unpriv profiling (`GB202` & `GV100` `[V]`) |
-| `kernel-wddm` WDDM miniport + DMA + `\Device\NvAdminDevice` | **Wave 6** | `[A][V]` | Pure `#![no_std]` Rust `.sys`, exact `displib!DxgkInitialize`, coherent DMA (`dma.rs`), `MajorFunction` hook-and-chain, `QueryAdapterInfo` (`Type 0/1/24/29`) |
-| WDDM Device/Alloc/Context/Paging/Submit DDI slots | **Next (Wave 7)** | `[A]` | REA exact `DRIVER_INITIALIZATION_DATA` offsets & wire clean-room WDDM state machines |
+| `kernel-wddm` WDDM miniport + DMA + `\Device\NvAdminDevice` | **Wave 7** | `[A][V]` | Pure `#![no_std]` Rust `.sys` (`26,624` B, `largest_stack: 144`, `simd_instructions: 0`), exact `displib!DxgkInitialize`, coherent DMA (`dma.rs`), `MajorFunction` hook-and-chain, `QueryAdapterInfo` (`Type 0/1/24/29`) |
+| WDDM Device/Alloc/Context/Paging/Submit/Interrupt DDI slots | **Wave 7** | `[A][V]` | All 29 WDDM 3.3 `DRIVER_INITIALIZATION_DATA` callbacks wired with compile-time `offset_of!` proofs backed by `#![forbid(unsafe_code)]` `WddmState` (`src/nvidia/src/wddm_state.rs`) |
 
 ---
 

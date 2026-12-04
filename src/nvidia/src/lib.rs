@@ -6,3 +6,4 @@
 pub mod gpu;
 pub mod hardware;
 pub mod rmapi;
+pub mod wddm_state;
