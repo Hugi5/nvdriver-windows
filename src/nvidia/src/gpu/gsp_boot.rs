@@ -1,15 +1,7 @@
 //! GSP-RM firmware selection and ABI profile (aligned with `nvdriver` R620/R580 support).
 
 use crate::gpu::chip_arch::ArchFamily;
-
-/// GSP-RM wire ABI branch (R620 default for RTX 5090 / 621.47; R580 compat for 582.xx).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GspAbiVersion {
-    R580,
-    R620,
-}
-
-pub const DEFAULT_GSP_ABI: GspAbiVersion = GspAbiVersion::R620;
+pub use crate::gpu::gsp_rpc::{GspAbiVersion, DEFAULT_GSP_ABI};
 
 /// Returns the Windows DriverStore GSP firmware filename (`%13%\gsp_*.bin`) required for
 /// `family`, or `None` for pre-GSP architectures (Maxwell, Pascal, Volta).

@@ -10,7 +10,7 @@ pub mod nt;
 pub mod pci;
 
 use core::panic::PanicInfo;
-use dxgk::{dxgk_initialize, DriverInitializationData};
+use dxgk::initialize_miniport_driver;
 use nt::{DriverObject, KeBugCheckEx, NtStatusRaw, UnicodeString, NVWIN_PANIC_BUGCHECK};
 
 /// Kernel driver entry point (`IMAGE_SUBSYSTEM_NATIVE`, `/ENTRY:DriverEntry`).
@@ -19,8 +19,7 @@ extern "system" fn DriverEntry(
     driver_object: *mut DriverObject,
     registry_path: *const UnicodeString,
 ) -> NtStatusRaw {
-    let init_data = DriverInitializationData::bootstrap();
-    unsafe { dxgk_initialize(driver_object, registry_path, &init_data) }.raw()
+    unsafe { initialize_miniport_driver(driver_object, registry_path) }.raw()
 }
 
 #[panic_handler]

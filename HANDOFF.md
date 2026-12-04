@@ -2,7 +2,19 @@
 
 Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `nvdriver`.
 
-## 0. Latest Status (2026-12-03 — Bootstrap Milestone 0)
+## 0. Latest Status (2026-12-03 — REA Wave 1 Complete)
+
+- **REA Wave 1 (`621.47` `nvlddmkm.sys` + `nvcuda64.dll` deep KMD/UMD contract recovery) + R620 GSP-RM (`GB202`) framing port complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `7,168` bytes, SHA-256 `4470eef1a4b548a1dc8003ae10b61116332868c63d148ed4a9ee5d6bbc37fa9a`, `largest_stack: 120`, `simd_instructions: 0`, `10/10` Rust unit/layout tests + `7/7` PE gate self-tests):**
+  - **Exact `displib!DxgkInitialize` & WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`kernel-wddm/src/dxgk.rs`, `src/common/abi/src/wddm.rs`):**
+    - Verified from `nvlddmkm.sys` (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `displib!DxgkInitialize` `0x1400e2b1c`): `DRIVER_INITIALIZATION_DATA` is `0x608` (1,544) bytes with `Version = 0x11007` (WDDM 3.3; WDDM 3.2 is `0x10004`) and compile-time `offset_of!` proofs for `+0x08..+0x110` (`AddDevice`, `StartDevice`, `StopDevice`, `RemoveDevice`, `DispatchIoRequest`, `InterruptRoutine`, `DpcRoutine`, `ResetDevice`, `Unload`, `QueryAdapterInfo`, `ResetFromTimeout`, `RestartFromTimeout`, `Escape`).
+    - Replaced placeholder IOCTL call with the exact `displib!DxgkInitialize` sequence: validate version whitelist (`STATUS_REVISION_MISMATCH`), open `\Device\DxgKrnl`, send internal IOCTL `0x00230047` (fallback `0x0023003F` on `STATUS_INVALID_DEVICE_REQUEST`) with 0B input / 8B output to retrieve `pfnDxgkInitialize`, and invoke it directly. Allocated `DriverInitializationData` in NonPagedPool so max kernel stack frame dropped to **120 bytes**.
+  - **Exact `NvlEscapeHeader` (`0x30` B) & `\\.\NvAdminDevice` (`0x08DE0008`) Contract (`src/common/abi/src/wddm.rs`, `src/nvidia/src/rmapi.rs`):**
+    - Verified shared 48-byte `NvlEscapeHeader` (`+0x00 = 0x4E564441` `"NVDA"`, `+0x04 = 0x00010002`, `+0x08 = size`, `+0x0c = 0x4E562A2A` `"NV**"`, `+0x10 = escape_id`, `+0x20 = context_id`) used by both WDDM `D3DKMTEscape` and `\\.\NvAdminDevice` (`DeviceIoControl(0x08DE0008)` with 12-byte `NvAdminIoctlHeader` prefix).
+    - Cataloged `57` distinct `escape_id` opcodes in `621.47` `nvcuda64.dll` (`37` KMD `0x0100_xxxx`, `2` Common `0x0200_xxxx`, `18` RM `0x0500_xxxx`).
+  - **R620 GSP-RM Framing Ported from `nvdriver` (`src/nvidia/src/gpu/gsp_rpc.rs`):**
+    - Ported `#![no_std]` `#![forbid(unsafe_code)]` R620 MCTP + NVDM + GMCAPI framing (`MCTP_MAGIC`, `NVDM_TYPE_RM_RPC = 0x25`, `NVDM_TYPE_GMCAPI = 0x26`, `RpcHeader`, `GmcApiHeader`, `BootPhase`, BAR0 doorbells `0x110c00`/`0x110c80`, `pack_message_620`/`unpack_message_620`).
+
+### Previous Milestone (2026-12-03 — Bootstrap Milestone 0, `c58343f`)
 
 - **Repository layout, REA baseline, pure-Rust `#![no_std]` WDDM miniport skeleton (`nvdriver_wddm.sys`), and full offline validation gate bootstrapped and passing.**
 - **Repo organization aligned 1:1 with [`nvdriver`](../nvdriver):**
@@ -21,13 +33,11 @@ Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `
   - Toolchain: `rustc 1.100.1`, LLVM (`clang`, `lld-link`, `llvm-dlltool`, `llvm-objdump`, `llvm-readobj`), MSVC BuildTools `link.exe`/`lib.exe`, Windows SDK `10.0.26100.0` (`signtool.exe`), Python 3.14.
   - Note: WDK `km` headers/libs (`10.0.26100.0\km\`) are not yet installed; `kernel-wddm/build.rs` auto-detects WDK when present and generates clean `.lib` import stubs from `kernel-wddm/defs/*.def` via `llvm-dlltool` in the meantime.
 
-## 1. Next Engineering Steps (Phase 1 -> Phase 2)
+## 1. Next Engineering Steps (REA Wave 2 -> Phase 2)
 
-1. **Deep REA of `621.47` `nvlddmkm.sys` + `nvcuda64.dll` `D3DKMTEscape` protocol:**
-   - Open `nvcuda64.dll` (11.35 MB) in REA to recover exact `D3DKMTEscape` private header magic, command IDs, RM call dispatch envelope, and `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_UMDRIVERPRIVATE`) struct layouts.
-   - Cross-check against `nvlddmkm.sys`'s `DxgkDdiEscape` and `DxgkDdiQueryAdapterInfo` handlers.
-2. **Verify `DxgkInitialize` exact IOCTL / `displib.lib` sequence via REA:**
-   - Decompile `nvlddmkm.sys`'s `DriverEntry` and statically-linked `DxgkInitialize` to confirm exact `DXGK_INTERFACE_VERSION` (WDDM 3.2) and `DRIVER_INITIALIZATION_DATA` size/field offsets.
-3. **Install Windows Driver Kit (WDK `10.0.26100.0`) on dev host** (optional for `displib.lib` + `inf2cat.exe` when ready to package & test-sign for VM RTX 5090 passthrough).
-4. **Port shared `#![no_std]` Blackwell `GB202` R620 GSP-RM modules from `nvdriver`** (`gsp_rpc`, `gsp_boot`, `gsp_image`, `gsp_transport`, `rmapi`) behind `nv-win-core`'s Windows OS-abstraction traits, keeping zero unsafe code in `src/nvidia`.
-5. **Attach RTX 5090 (`10DE:2B85`) via VFIO to this Windows VM** and capture canonical stock `621.47` baseline transcripts before first `nvdriver_wddm.sys` load.
+1. **REA the `18` RM `0x0500_xxxx` escapes and `0x01000001` KMD adapter escape in `621.47` `nvcuda64.dll` / `nvlddmkm.sys`:**
+   - Map each `0x0500_xxxx` opcode (`0x05000003`, `0x0500000c`, `0x05000024`, `0x0500002a`, `0x0500002b`, `0x0500002c`, etc.) to its exact RM call (`NV_ESC_RM_ALLOC`, `NV_ESC_RM_CONTROL`, `NV_ESC_RM_FREE`, `MAP_MEMORY`, etc.) and payload layout.
+   - Implement `\\.\NvAdminDevice` control device creation & `IRP_MJ_DEVICE_CONTROL(0x08DE0008)` in `kernel-wddm` alongside `DxgkDdiEscape`.
+2. **REA `DxgkDdiQueryAdapterInfo` (`0x14195f0e0` in `nvlddmkm.sys`) for `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`), `DriverCaps` (`Type = 1`), and `QuerySegment4` (`Type = 24`).**
+3. **Port `nvdriver`'s `GB202` R620 GSP-RM firmware unpack/WPR2/sequencer/booter core (`gsp_boot`, `gsp_image`, `gsp_transport`, `rmapi`) into `src/nvidia/`.**
+4. **Install WDK `10.0.26100.0` (for `inf2cat.exe` / optional `displib.lib`), attach RTX 5090 (`10DE:2B85`) via VFIO to this Windows VM, and capture canonical stock `621.47` transcripts before first live `nvdriver_wddm.sys` load.**
