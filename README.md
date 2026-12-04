@@ -2,7 +2,9 @@
 
 <img width="1376" height="768" alt="nvdriver-windows — The Official Unofficial NVIDIA Windows Driver" src="assets/hero.jpg" />
 
-**A 100% Rust, clean-room, open-source, high-performance Windows GPU driver for CUDA, Desktop, and Gaming — built on the architecture and hardware research of [`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver).**
+> **Platform:** This is the **Windows** driver repository. For Linux, see **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)**.
+
+**A 100% Rust, clean-room, open-source, high-performance Windows GPU driver for CUDA, Desktop, and Gaming — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
 
 > **Project Status: Early Architecture & Planning**
 > `nvdriver-windows` is in its initial design and foundation phase. It is **not** yet installable or ready for daily-driver desktop, gaming, or CUDA use.
@@ -11,7 +13,7 @@
 
 ## Vision & Goals
 
-[`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver) proved that a clean-room `#![no_std]` Rust kernel driver can achieve full hardware parity — and unlock artificial software limits — on real NVIDIA silicon on Linux.
+[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver) proved that a clean-room `#![no_std]` Rust kernel driver can achieve full hardware parity — and unlock artificial software limits — on real NVIDIA silicon on Linux.
 
 **`nvdriver-windows`** builds on that foundation with one ambitious goal: **deliver a complete, fast, 100% Rust, open-source NVIDIA driver for Windows covering CUDA, Desktop, and Gaming.**
 
@@ -93,7 +95,7 @@ flowchart TD
     UMD["Open User-Mode Driver Layer (UMD)<br/>(WDDM Graphics UMD · Vulkan ICD · CUDA / Compute Runtime)"]
     DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys — WDDM)"]
     KMD["nvdriver-windows KMD (.sys) — Pure #![no_std] Rust<br/>(WDDM Miniport via windows-drivers-rs: PCIe/DMA/IRQ, VidPn Display, VidMm/VidSch)"]
-    CORE["Shared #![no_std] Rust GPU Core<br/>(from QuixiAI/nvdriver: HALs, MMU, FIFO, GSP-RM, NVENC/NVDEC, Telemetry)"]
+    CORE["Shared #![no_std] Rust GPU Core<br/>(from nvdriver/nvdriver: HALs, MMU, FIFO, GSP-RM, NVENC/NVDEC, Telemetry)"]
     HW["NVIDIA Discrete PCIe GPUs<br/>(Maxwell · Pascal · Volta · Turing · Ampere · Ada · Blackwell)"]
 
     UM --> UMD --> DXG --> KMD --> CORE --> HW
@@ -104,7 +106,7 @@ flowchart TD
 ## Roadmap
 
 - **Phase 1 — Foundation & All-Rust WDK Build Infrastructure**
-  - Extract / align the OS-agnostic `#![no_std]` Rust core interface with `QuixiAI/nvdriver`.
+  - Extract / align the OS-agnostic `#![no_std]` Rust core interface with [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).
   - Set up a 100% Rust Windows Driver Kit (WDK) build pipeline (`windows-drivers-rs` / `cargo-wdk`), kernel ABI/stack hygiene checks, and a test-signed VM / VFIO passthrough harness.
 - **Phase 2 — Device Bring-Up, Telemetry & CUDA Compute**
   - Pure-Rust WDDM miniport skeleton (`DriverEntry`, `DxgkInitialize`, PCIe BAR/MMIO mapping, DMA, MSI-X interrupts).
@@ -127,7 +129,7 @@ flowchart TD
 
 Interested in pure-Rust Windows WDDM kernel drivers, `#![no_std]` systems programming, GPU bring-up, CUDA compute, or open-source graphics/gaming stacks? Open an issue or PR to help shape Phase 1!
 
-Built upon the pioneering open-source work of **[`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver)** (Eric Hartford and all `nvdriver` contributors).
+Built upon the pioneering open-source work of **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** (Eric Hartford and all `nvdriver` contributors).
 
 ## License
 
