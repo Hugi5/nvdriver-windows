@@ -118,6 +118,18 @@ flowchart TD
 
 ---
 
+## Documentation
+
+- [docs/INSTALL.md](docs/INSTALL.md): Planned Windows WDK / `cargo-wdk` build prerequisites, test-VM setup, and safe rollback to stock `nvlddmkm.sys`.
+- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip + Rubin architecture table, Windows verification status, and target unlocked hardware capabilities.
+- [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md): Safe Windows GPU bring-up via disposable VFIO Windows VMs, KDNET WinDbg debugging, and crash dump capture.
+- [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md): Windows 10/11 WDDM & WDK (`windows-drivers-rs`) compatibility rules and IRQL constraints.
+- [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md) & [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): Offline unit/oracle testing and stock Windows driver replay methodology.
+- [AGENTS.md](AGENTS.md) & [CLAUDE.md](CLAUDE.md): Agent REA-first workflow, pure-Rust Windows kernel hygiene, safety rules, and PR review gate.
+- [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) & [HANDOFF.md](HANDOFF.md): Contribution guidelines, private vulnerability reporting, and engineering log.
+
+---
+
 ## Clean-Room Policy & Disclaimer
 
 - **Strict clean-room development:** This repository contains **zero** proprietary NVIDIA binaries, firmware blobs, SDK headers, or copied/decompiled code. Any firmware required by the hardware (such as signed GSP firmware) is loaded from the user's own system at runtime and is never redistributed here.

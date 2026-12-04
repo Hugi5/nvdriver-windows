@@ -1,0 +1,46 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Windows Driver Kit (WDK) / PE-COFF build outputs
+**/_out/
+*.sys
+*.pdb
+*.cat
+*.cer
+*.pfx
+*.obj
+*.lib
+*.exp
+*.dll
+*.exe
+*.ilk
+*.iobj
+*.ipdb
+*.tlog
+*.log
+*.dmp
+
+# Python tooling
+__pycache__/
+*.pyc
+*.pyo
+
+# Local scratch, staging, captures & hardware run logs
+/_stage/
+/tmp/
+/reports/build-*.log
+/reports/windbg-*.log
+/reports/vfio-guest-*.log
+/reports/vfio-guest-*.json
+/reports/stock-*.json
+/reports/stock-*.txt
+/captures/.build/
+/captures/ours/
+/captures/stock/
+/captures/baseline/
+/captures/desktop/
+/captures/*.jsonl
+/captures/*.etl
+/captures/*.stdout
+/captures/*.stderr

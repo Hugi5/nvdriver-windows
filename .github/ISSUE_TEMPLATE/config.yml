@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GPU Support Matrix & Target Parity
+    url: https://github.com/nvdriver/nvdriver-windows/blob/main/docs/PARITY_AND_UNLOCKS.md
+    about: Check current Windows architecture status and target hardware unlocks before opening an issue.
+  - name: Windows WDK & WDDM Compatibility Notes
+    url: https://github.com/nvdriver/nvdriver-windows/blob/main/docs/WDK_COMPAT.md
+    about: Check supported Windows builds, WDDM versions, and WDK/windows-drivers-rs build requirements.
+  - name: Linux Driver Repository (nvdriver/nvdriver)
+    url: https://github.com/nvdriver/nvdriver
+    about: Looking for the Linux kernel driver? Open Linux issues on nvdriver/nvdriver.

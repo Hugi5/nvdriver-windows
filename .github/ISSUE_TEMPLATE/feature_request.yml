@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a WDDM capability, user-mode graphics/CUDA feature, hardware unlock, or driver subsystem enhancement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & hardware/WDDM evidence
+      description: What hardware, Windows API (WDDM/D3D/Vulkan/CUDA), or workload benefits from this feature? Link WDK documentation, `nvdriver/nvdriver` references, or stock driver behavior if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed pure-Rust design & safety invariants
+      description: Describe the clean-room `#![no_std]` Rust architecture (`windows-drivers-rs`), IRQL boundaries, opt-in registry parameters (if risky/OC), and TDR/rollback fail-safe behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification plan
+      description: How can this be verified offline (unit tests, Fake GSP / hardware-core oracles, WDDM mocks) and inside a disposable VFIO Windows VM?
+    validations:
+      required: true
