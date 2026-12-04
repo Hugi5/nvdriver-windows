@@ -4,10 +4,13 @@
 
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{
-    esc_id, EscapeCategory, EscapeHeader, NativeEscapeOp, NvAdminIoctlHeader, NvlEscapeHeader,
-    RmAlloc21, RmDupObject, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE,
-    NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT,
-    UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
+    esc_id, EscapeCategory, EscapeHeader, KmdAdapterInfo, NativeEscapeOp, NvAdminIoctlHeader,
+    NvlEscapeHeader, RmAlloc21, RmAllocContextDma2, RmAllocInlineHeader, RmAllocMemory64,
+    RmBindContextDma, RmConfigGet, RmControlInlineHeader, RmDupObject, RmI2cAccess, RmMapMemory,
+    RmMapMemoryDma, RmShare, RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE,
+    NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
+    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT, UMDRIVERPRIVATE_OFF_GPU_IDS,
+    UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{NvStatus, RmAlloc, RmControl, RmFree, Wire, DRIVER_VERSION};
 
@@ -22,6 +25,33 @@ pub mod rm_class {
 
 const MAX_CLIENTS: usize = 32;
 const MAX_OBJECTS: usize = 128;
+const MAX_DMA_MAPPINGS: usize = 64;
+
+/// Default simulated GPU VA bump allocator base for `RM_MAP_MEMORY_DMA` (64 MiB aligned).
+const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
+/// Default reported VRAM size when identity is GB202 (RTX 5090 = 32 GiB).
+const DEFAULT_VRAM_BYTES: u64 = 32u64 << 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DmaMappingEntry {
+    in_use: bool,
+    h_client: u32,
+    h_memory: u32,
+    dma_offset: u64,
+    length: u64,
+}
+
+impl DmaMappingEntry {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            h_client: 0,
+            h_memory: 0,
+            dma_offset: 0,
+            length: 0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RmObjectEntry {
@@ -44,25 +74,36 @@ impl RmObjectEntry {
     }
 }
 
-/// Stateful `#![no_std]` RM client/object handle server for Windows escape dispatch.
+/// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
     next_client_handle: u32,
+    next_gpu_va: u64,
+    vram_total: u64,
+    vram_used: u64,
     clients: [u32; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
+    dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
 }
 
 impl RmServer {
     pub const fn new() -> Self {
         Self {
             next_client_handle: 0xC1D0_0001,
+            next_gpu_va: GPU_VA_BASE,
+            vram_total: DEFAULT_VRAM_BYTES,
+            vram_used: 0,
             clients: [0; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
+            dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
         }
     }
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
     pub fn init_zeroed(&mut self) {
         self.next_client_handle = 0xC1D0_0001;
+        self.next_gpu_va = GPU_VA_BASE;
+        self.vram_total = DEFAULT_VRAM_BYTES;
+        self.vram_used = 0;
     }
 
     fn has_client(&self, h_client: u32) -> bool {
@@ -132,6 +173,11 @@ impl RmServer {
             return NvStatus::INVALID_CLIENT;
         }
         if h_object == h_root {
+            for m in &mut self.dma_mappings {
+                if m.in_use && m.h_client == h_root {
+                    *m = DmaMappingEntry::empty();
+                }
+            }
             for o in &mut self.objects {
                 if o.in_use && o.h_client == h_root {
                     *o = RmObjectEntry::empty();
@@ -171,26 +217,317 @@ impl RmServer {
         }
     }
 
+    fn has_object(&self, h_client: u32, h_object: u32) -> bool {
+        h_object == h_client
+            || self
+                .objects
+                .iter()
+                .any(|o| o.in_use && o.h_client == h_client && o.h_object == h_object)
+    }
+
     fn handle_control(&self, ctrl: &RmControl) -> NvStatus {
         if !self.has_client(ctrl.h_client) {
             return NvStatus::INVALID_CLIENT;
         }
-        if ctrl.h_object != ctrl.h_client
-            && !self
-                .objects
-                .iter()
-                .any(|o| o.in_use && o.h_client == ctrl.h_client && o.h_object == ctrl.h_object)
-        {
+        if !self.has_object(ctrl.h_client, ctrl.h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
-        // Individual RM control handlers will be wired as REA/GSP-RM controls are ported.
         NvStatus::NOT_SUPPORTED
+    }
+
+    #[inline(never)]
+    fn handle_kmd_adapter_info(
+        &self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        if payload.len() != KmdAdapterInfo::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        payload.fill(0);
+        // flags = 1 (valid NVIDIA adapter), adapter_id = 1
+        payload[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+        payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+        let (chip_id, arch_id) = match identity {
+            Some(id) => (id.boot_id.chip_id, id.arch_family as u32),
+            None => (0x1b2, 0x1b),
+        };
+        payload[0x08..0x0c].copy_from_slice(&chip_id.to_le_bytes());
+        payload[0x0c..0x10].copy_from_slice(&arch_id.to_le_bytes());
+        payload[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        payload[0x14..0x18].copy_from_slice(&0x0100u32.to_le_bytes());
+        let n = DRIVER_VERSION.len().min(32);
+        payload[0x18..0x18 + n].copy_from_slice(&DRIVER_VERSION[..n]);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_config_get(
+        &self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        let mut req = RmConfigGet::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if !self.has_client(req.h_client) {
+            req.status = NvStatus::INVALID_CLIENT.0;
+        } else {
+            req.value = match req.index {
+                0x0000_0001 => identity.map_or(0x1b2, |id| id.boot_id.chip_id),
+                _ => 0,
+            };
+            req.status = NvStatus::OK.0;
+        }
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_vid_heap_control(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        if payload.len() != RmVidHeapControl::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let h_root = u32::from_le_bytes(payload[0x00..0x04].try_into().unwrap());
+        let function = u32::from_le_bytes(payload[0x08..0x0c].try_into().unwrap());
+        let status = if !self.has_client(h_root) {
+            NvStatus::INVALID_CLIENT
+        } else {
+            match function {
+                // NVOS32_FUNCTION_INFO (5) / FREE (4) / ALLOC_SIZE (2)
+                2 => {
+                    let size = u64::from_le_bytes(payload[0x38..0x40].try_into().unwrap());
+                    let align_sz = (size.saturating_add(0xfff)) & !0xfff;
+                    if self.vram_used.saturating_add(align_sz) <= self.vram_total {
+                        let off = self.vram_used;
+                        self.vram_used = self.vram_used.saturating_add(align_sz);
+                        payload[0x30..0x38].copy_from_slice(&off.to_le_bytes());
+                        NvStatus::OK
+                    } else {
+                        NvStatus::INSUFFICIENT_RESOURCES
+                    }
+                }
+                4 | 5 => NvStatus::OK,
+                _ => NvStatus::OK,
+            }
+        };
+        let free = self.vram_total.saturating_sub(self.vram_used);
+        payload[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
+        payload[0x18..0x20].copy_from_slice(&self.vram_total.to_le_bytes());
+        payload[0x20..0x28].copy_from_slice(&free.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_i2c_access(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmI2cAccess::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        req.status = if !self.has_client(req.h_client) {
+            NvStatus::INVALID_CLIENT.0
+        } else {
+            NvStatus::NOT_SUPPORTED.0
+        };
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_map_memory(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmMapMemory::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if !self.has_client(req.h_client) {
+            req.status = NvStatus::INVALID_CLIENT.0;
+        } else if !self.has_object(req.h_client, req.h_memory) {
+            req.status = NvStatus::OBJECT_NOT_FOUND.0;
+        } else {
+            req.status = NvStatus::OK.0;
+        }
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_map_memory_dma(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmMapMemoryDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if !self.has_client(req.h_client) {
+            req.status = NvStatus::INVALID_CLIENT.0;
+        } else if !self.has_object(req.h_client, req.h_memory) {
+            req.status = NvStatus::OBJECT_NOT_FOUND.0;
+        } else if let Some(slot) = self.dma_mappings.iter_mut().find(|m| !m.in_use) {
+            let align_len = (req.length.max(0x1000).saturating_add(0xffff)) & !0xffff;
+            let va = if req.dma_offset != 0 {
+                req.dma_offset
+            } else {
+                let assigned = self.next_gpu_va;
+                self.next_gpu_va = self.next_gpu_va.saturating_add(align_len);
+                assigned
+            };
+            *slot = DmaMappingEntry {
+                in_use: true,
+                h_client: req.h_client,
+                h_memory: req.h_memory,
+                dma_offset: va,
+                length: align_len,
+            };
+            req.dma_offset = va;
+            req.status = NvStatus::OK.0;
+        } else {
+            req.status = NvStatus::INSUFFICIENT_RESOURCES.0;
+        }
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_unmap_memory_dma(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmUnmapMemoryDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if !self.has_client(req.h_client) {
+            req.status = NvStatus::INVALID_CLIENT.0;
+        } else if let Some(slot) = self.dma_mappings.iter_mut().find(|m| {
+            m.in_use
+                && m.h_client == req.h_client
+                && m.h_memory == req.h_memory
+                && m.dma_offset == req.dma_offset
+        }) {
+            *slot = DmaMappingEntry::empty();
+            req.status = NvStatus::OK.0;
+        } else {
+            req.status = NvStatus::OBJECT_NOT_FOUND.0;
+        }
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_alloc_context_dma2(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req =
+            RmAllocContextDma2::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        req.status = match self.alloc_object(
+            req.h_object_parent,
+            req.h_object_parent,
+            req.h_object_new,
+            req.h_class,
+        ) {
+            Ok(_) => NvStatus::OK.0,
+            Err(st) => st.0,
+        };
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_bind_context_dma(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmBindContextDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        req.status = if !self.has_client(req.h_client) {
+            NvStatus::INVALID_CLIENT.0
+        } else if !self.has_object(req.h_client, req.h_ctx_dma) {
+            NvStatus::OBJECT_NOT_FOUND.0
+        } else {
+            NvStatus::OK.0
+        };
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_alloc_memory64(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmAllocMemory64::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        req.status = match self.alloc_object(
+            req.h_root,
+            req.h_object_parent,
+            req.h_object_new,
+            req.h_class,
+        ) {
+            Ok(_) => NvStatus::OK.0,
+            Err(st) => st.0,
+        };
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_alloc_inline(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        if payload.len() < RmAllocInlineHeader::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut hdr = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let need = RmAllocInlineHeader::SIZE
+            .checked_add(hdr.params_size as usize)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if need > payload.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
+            Ok(h) => {
+                if matches!(
+                    hdr.class,
+                    rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
+                ) {
+                    hdr.h_root = h;
+                    hdr.h_new = h;
+                    if hdr.params_size >= 4 {
+                        payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
+                            .copy_from_slice(&h.to_le_bytes());
+                    }
+                }
+                hdr.status = NvStatus::OK.0;
+            }
+            Err(st) => hdr.status = st.0,
+        }
+        hdr.encode(&mut payload[..RmAllocInlineHeader::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_control_inline(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        if payload.len() < RmControlInlineHeader::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut hdr = RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let need = RmControlInlineHeader::SIZE
+            .checked_add(hdr.params_size as usize)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if need > payload.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        hdr.status = if !self.has_client(hdr.h_client) {
+            NvStatus::INVALID_CLIENT.0
+        } else if !self.has_object(hdr.h_client, hdr.h_object) {
+            NvStatus::OBJECT_NOT_FOUND.0
+        } else {
+            NvStatus::NOT_SUPPORTED.0
+        };
+        hdr.encode(&mut payload[..RmControlInlineHeader::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_share(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
+        let mut req = RmShare::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        req.status = if !self.has_client(req.h_client) {
+            NvStatus::INVALID_CLIENT.0
+        } else if !self.has_object(req.h_client, req.h_object) {
+            NvStatus::OBJECT_NOT_FOUND.0
+        } else {
+            NvStatus::OK.0
+        };
+        req.encode(payload)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(())
     }
 
     /// Dispatches an REA-verified 48-byte `NvlEscapeHeader` packet in-place.
     pub fn dispatch_nvl_escape(
         &mut self,
-        _identity: Option<ProbedIdentity>,
+        identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
         if buf.len() < NVL_ESC_HEADER_BYTES {
@@ -208,6 +545,7 @@ impl RmServer {
 
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
         match hdr.escape_id {
+            esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::RM_ALLOC_NVOS21 => {
                 let mut req = RmAlloc21::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
@@ -222,8 +560,22 @@ impl RmServer {
                 }
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                Ok(total_size)
             }
+            esc_id::RM_CONFIG_GET => self.handle_config_get(identity, payload)?,
+            esc_id::RM_FREE => {
+                let mut req = RmFree::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+                req.status = self.free_object(req.h_root, req.h_object).0;
+                req.encode(payload)
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+            }
+            esc_id::RM_VID_HEAP_CONTROL => self.handle_vid_heap_control(payload)?,
+            esc_id::RM_I2C_ACCESS => self.handle_i2c_access(payload)?,
+            esc_id::RM_MAP_MEMORY => self.handle_map_memory(payload)?,
+            esc_id::RM_MAP_MEMORY_DMA => self.handle_map_memory_dma(payload)?,
+            esc_id::RM_UNMAP_MEMORY_DMA => self.handle_unmap_memory_dma(payload)?,
+            esc_id::RM_ALLOC_CONTEXT_DMA2 => self.handle_alloc_context_dma2(payload)?,
+            esc_id::RM_BIND_CONTEXT_DMA => self.handle_bind_context_dma(payload)?,
+            esc_id::RM_ALLOC_MEMORY64 => self.handle_alloc_memory64(payload)?,
             esc_id::RM_ALLOC_WITH_RIGHTS => {
                 let mut req = RmAlloc::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
@@ -238,21 +590,12 @@ impl RmServer {
                 }
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                Ok(total_size)
-            }
-            esc_id::RM_FREE => {
-                let mut req = RmFree::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                req.status = self.free_object(req.h_root, req.h_object).0;
-                req.encode(payload)
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                Ok(total_size)
             }
             esc_id::RM_CONTROL => {
                 let mut req = RmControl::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 req.status = self.handle_control(&req).0;
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                Ok(total_size)
             }
             esc_id::RM_DUP_OBJECT => {
                 let mut req =
@@ -260,15 +603,22 @@ impl RmServer {
                 req.status = self.dup_object(&req).0;
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                Ok(total_size)
             }
-            _ => match hdr.category() {
-                EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
-                    Err(NvStatus::NOT_SUPPORTED)
-                }
-                EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
-            },
+            esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(payload)?,
+            esc_id::RM_CONTROL_INLINE => self.handle_control_inline(payload)?,
+            esc_id::RM_SHARE => self.handle_share(payload)?,
+            _ => {
+                return match hdr.category() {
+                    EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
+                        Err(NvStatus::NOT_SUPPORTED)
+                    }
+                    EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
+                };
+            }
         }
+        // Mark `NvlEscapeHeader+0x2c` = 1 (`NVL_ESC_STATUS_SUCCESS`) checked by `nvcuda64.dll`.
+        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        Ok(total_size)
     }
 
     /// Unwraps a `\\.\NvAdminDevice` `DeviceIoControl(0x08DE0008)` buffer (`12B prefix + NvlEscapeHeader + payload`).
@@ -584,6 +934,247 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(out[0x3e04..0x3e08].try_into().unwrap()),
             0x0100
+        );
+    }
+
+    fn make_nvl_hdr(escape_id: u32, size: u32) -> NvlEscapeHeader {
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+    }
+
+    #[test]
+    fn wave5_full_rm_0500_and_kmd_adapter_info_escapes() {
+        let mut srv = RmServer::new();
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+
+        // 1. 0x01000001 KMD_ADAPTER_INFO (0xc0 B over D3DKMTEscape)
+        let mut kmd_buf = [0u8; 0xc0];
+        make_nvl_hdr(esc_id::KMD_ADAPTER_INFO, 0xc0)
+            .encode(&mut kmd_buf[..0x30])
+            .unwrap();
+        assert_eq!(
+            srv.dispatch_nvl_escape(Some(gb202), &mut kmd_buf).unwrap(),
+            0xc0
+        );
+        assert_eq!(
+            u32::from_le_bytes(kmd_buf[0x2c..0x30].try_into().unwrap()),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let kmd_info = KmdAdapterInfo::decode(&kmd_buf[0x30..0xc0]).unwrap();
+        assert_eq!(kmd_info.chip_id, 0x1b2);
+        assert_eq!(kmd_info.gpu_count, 1);
+
+        // 2. 0x0500002a RM_ALLOC_INLINE for NV01_ROOT_CLIENT (0x4c B = 0x30 + 0x18 + 4)
+        let mut alloc_inline = [0u8; 0x4c];
+        make_nvl_hdr(esc_id::RM_ALLOC_INLINE, 0x4c)
+            .encode(&mut alloc_inline[..0x30])
+            .unwrap();
+        RmAllocInlineHeader {
+            h_root: 0,
+            h_parent: 0,
+            h_new: 0,
+            class: rm_class::NV01_ROOT_CLIENT,
+            params_size: 4,
+            status: 0,
+        }
+        .encode(&mut alloc_inline[0x30..0x48])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut alloc_inline)
+            .unwrap();
+        let h_client = u32::from_le_bytes(alloc_inline[0x48..0x4c].try_into().unwrap());
+        assert_ne!(h_client, 0);
+
+        // 3. 0x0500000b RM_CONFIG_GET (0x44 B)
+        let mut cfg_buf = [0u8; 0x44];
+        make_nvl_hdr(esc_id::RM_CONFIG_GET, 0x44)
+            .encode(&mut cfg_buf[..0x30])
+            .unwrap();
+        RmConfigGet {
+            h_client,
+            h_device: 0x1001,
+            index: 1,
+            value: 0,
+            status: 0,
+        }
+        .encode(&mut cfg_buf[0x30..0x44])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut cfg_buf).unwrap();
+        let cfg_resp = RmConfigGet::decode(&cfg_buf[0x30..0x44]).unwrap();
+        assert_eq!(cfg_resp.status, NvStatus::OK.0);
+        assert_eq!(cfg_resp.value, 0x1b2);
+
+        // 4. 0x05000010 RM_VID_HEAP_CONTROL (0xe8 B)
+        let mut heap_buf = [0u8; 0xe8];
+        make_nvl_hdr(esc_id::RM_VID_HEAP_CONTROL, 0xe8)
+            .encode(&mut heap_buf[..0x30])
+            .unwrap();
+        heap_buf[0x30..0x34].copy_from_slice(&h_client.to_le_bytes());
+        heap_buf[0x38..0x3c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+        heap_buf[0x68..0x70].copy_from_slice(&(0x10_0000u64).to_le_bytes());
+        srv.dispatch_nvl_escape(Some(gb202), &mut heap_buf).unwrap();
+        let heap_resp = RmVidHeapControl::decode(&heap_buf[0x30..0xe8]).unwrap();
+        assert_eq!(heap_resp.status, NvStatus::OK.0);
+        assert_eq!(heap_resp.total, 32u64 << 30);
+        assert_eq!(heap_resp.free, (32u64 << 30) - 0x10_0000);
+
+        // 5. 0x05000020 RM_ALLOC_MEMORY64 + 0x05000018 RM_MAP_MEMORY + 0x0500001b/1c DMA map/unmap
+        let mut mem_buf = [0u8; 0x70];
+        make_nvl_hdr(esc_id::RM_ALLOC_MEMORY64, 0x70)
+            .encode(&mut mem_buf[..0x30])
+            .unwrap();
+        RmAllocMemory64 {
+            h_root: h_client,
+            h_object_parent: h_client,
+            h_object_new: 0x3001,
+            h_class: 0x0040,
+            flags: 0,
+            _pad0: 0,
+            p_memory: 0,
+            limit: 0x1_0000,
+            reserved0: 0,
+            reserved1: 0,
+            status: 0,
+            _pad1: 0,
+        }
+        .encode(&mut mem_buf[0x30..0x70])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut mem_buf).unwrap();
+        assert_eq!(
+            RmAllocMemory64::decode(&mem_buf[0x30..0x70])
+                .unwrap()
+                .status,
+            NvStatus::OK.0
+        );
+
+        let mut map_dma = [0u8; 0x60];
+        make_nvl_hdr(esc_id::RM_MAP_MEMORY_DMA, 0x60)
+            .encode(&mut map_dma[..0x30])
+            .unwrap();
+        RmMapMemoryDma {
+            h_client,
+            h_device: h_client,
+            h_dma: 0x4001,
+            h_memory: 0x3001,
+            offset: 0,
+            length: 0x1_0000,
+            dma_offset: 0,
+            status: 0,
+            flags: 0,
+        }
+        .encode(&mut map_dma[0x30..0x60])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut map_dma).unwrap();
+        let dma_resp = RmMapMemoryDma::decode(&map_dma[0x30..0x60]).unwrap();
+        assert_eq!(dma_resp.status, NvStatus::OK.0);
+        assert!(dma_resp.dma_offset >= GPU_VA_BASE);
+
+        let mut unmap_dma = [0u8; 0x50];
+        make_nvl_hdr(esc_id::RM_UNMAP_MEMORY_DMA, 0x50)
+            .encode(&mut unmap_dma[..0x30])
+            .unwrap();
+        RmUnmapMemoryDma {
+            h_client,
+            h_device: h_client,
+            h_dma: 0x4001,
+            h_memory: 0x3001,
+            dma_offset: dma_resp.dma_offset,
+            status: 0,
+            flags: 0,
+        }
+        .encode(&mut unmap_dma[0x30..0x50])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut unmap_dma)
+            .unwrap();
+        assert_eq!(
+            RmUnmapMemoryDma::decode(&unmap_dma[0x30..0x50])
+                .unwrap()
+                .status,
+            NvStatus::OK.0
+        );
+
+        // 6. 0x0500001d ALLOC_CONTEXT_DMA2 + 0x0500001e BIND_CONTEXT_DMA + 0x0500002c SHARE
+        let mut ctx_buf = [0u8; 0x68];
+        make_nvl_hdr(esc_id::RM_ALLOC_CONTEXT_DMA2, 0x68)
+            .encode(&mut ctx_buf[..0x30])
+            .unwrap();
+        RmAllocContextDma2 {
+            h_object_parent: h_client,
+            h_sub_device: 0,
+            h_object_new: 0x5001,
+            h_class: 0x0002,
+            flags: 0,
+            selector: 0,
+            h_memory: 0x3001,
+            _pad0: 0,
+            offset: 0,
+            limit: 0x1_0000,
+            status: 0,
+            _pad1: 0,
+        }
+        .encode(&mut ctx_buf[0x30..0x68])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut ctx_buf).unwrap();
+        assert_eq!(
+            RmAllocContextDma2::decode(&ctx_buf[0x30..0x68])
+                .unwrap()
+                .status,
+            NvStatus::OK.0
+        );
+
+        let mut bind_buf = [0u8; 0x40];
+        make_nvl_hdr(esc_id::RM_BIND_CONTEXT_DMA, 0x40)
+            .encode(&mut bind_buf[..0x30])
+            .unwrap();
+        RmBindContextDma {
+            h_client,
+            h_channel: 0x6001,
+            h_ctx_dma: 0x5001,
+            status: 0,
+        }
+        .encode(&mut bind_buf[0x30..0x40])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut bind_buf).unwrap();
+        assert_eq!(
+            RmBindContextDma::decode(&bind_buf[0x30..0x40])
+                .unwrap()
+                .status,
+            NvStatus::OK.0
+        );
+
+        let mut share_buf = [0u8; 0x48];
+        make_nvl_hdr(esc_id::RM_SHARE, 0x48)
+            .encode(&mut share_buf[..0x30])
+            .unwrap();
+        RmShare {
+            h_client,
+            h_object: 0x3001,
+            share_policy: 1,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut share_buf[0x30..0x48])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut share_buf)
+            .unwrap();
+        assert_eq!(
+            RmShare::decode(&share_buf[0x30..0x48]).unwrap().status,
+            NvStatus::OK.0
         );
     }
 }

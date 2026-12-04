@@ -4,7 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 4 Complete)
+## 0. Latest Status (2026-12-03 — REA Wave 5 Complete)
+
+- **REA Wave 5 (Complete `621.47` RM `0x0500_xxxx` & KMD `0x01000001` Escape Surface) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `16,384` bytes, SHA-256 `cf378301f988639499d33d7ce9603d4a1d9fcdc424480fee1c72c59b3cd63add`, `largest_stack: 144`, `simd_instructions: 0`, `17/17` Rust tests + `7/7` PE gate self-tests):**
+  - **Complete REA documentation (`analysis/closed-driver-621/rm-escapes-0500.md`, `[A]`):** Verified exact buffer sizes, payload offsets, and transports for all 18 RM `0x0500_xxxx` escapes plus `0x01000001` (`KMD_ADAPTER_INFO`, `0xc0` B) directly in `621.47` `nvcuda64.dll` (`0x180285755..0x1802862f3`, `0x1804125a0..0x180414b80`). Discovered the critical `NvlEscapeHeader+0x2c` (`escape_result >= 1`) completion contract checked by `nvcuda64.dll` after `D3DKMTEscape`.
+  - **Exact `Wire` codecs & layout tests (`src/common/abi/src/wddm.rs`):** Added `KmdAdapterInfo`, `RmConfigGet`, `RmVidHeapControl`, `RmI2cAccess`, `RmMapMemory`, `RmMapMemoryDma`, `RmUnmapMemoryDma`, `RmAllocContextDma2`, `RmBindContextDma`, `RmAllocMemory64`, `RmAllocInlineHeader` (`0x0500002a`), and `RmControlInlineHeader` (`0x0500002b`).
+  - **Stateful `RmServer` escape handlers (`src/nvidia/src/rmapi.rs`):** Wired all 18 RM escapes + `KMD_ADAPTER_INFO` across both `DxgkDdiEscape` and `\\.\NvAdminDevice` `DeviceIoControl(0x08DE0008)` using `#[inline(never)]` helpers to keep kernel stack frames `<= 144` bytes, with stateful VRAM bump allocator and GPU VA DMA mapping table.
+
+### Previous Milestone (2026-12-03 — REA Wave 4, `26bdb1f`)
 
 - **REA Wave 4 (Windows Coherent DMA, R620 GSP-RM Transport & `GB202` End-to-End Boot Pipeline) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `12,800` bytes, SHA-256 `4432f1938ea540e4b5cd4b66a0f245901f6e5bef2b433ebcce38d7c6b38b47de`, `largest_stack: 120`, `simd_instructions: 0`, `15/15` Rust tests + `7/7` PE gate self-tests):**
   - **Windows coherent DMA allocator (`kernel-wddm/src/dma.rs`, `kernel-wddm/src/nt.rs`, `kernel-wddm/defs/ntoskrnl.def`):** Added `DmaAllocation` RAII wrapper over `MmAllocateContiguousMemorySpecifyCache`, `MmGetPhysicalAddress`, and `MmFreeContiguousMemorySpecifyCache` (all verified present in `621.47` `nvlddmkm.sys` static imports), with `PageRun` interop and volatile zero-fill (zero SIMD/CRT emissions).
