@@ -58,9 +58,18 @@ pub enum QueryAdapterInfoType {
     UmDriverPrivate = 0,
     DriverCaps = 1,
     QuerySegment = 2,
+    QuerySegment2 = 4,
+    QuerySegment3 = 5,
+    PageTableLevelDesc = 14,
+    PhysicalAdapterCaps = 15,
     QuerySegment4 = 24,
+    DriverCapsExt = 25,
+    Wddm27Caps = 26,
+    Wddm30Caps = 27,
     DdiVersion = 29,
     GpuMmuCaps = 31,
+    Wddm32Caps = 34,
+    NodeMetadata = 46,
 }
 
 impl QueryAdapterInfoType {
@@ -69,9 +78,18 @@ impl QueryAdapterInfoType {
             0 => Some(Self::UmDriverPrivate),
             1 => Some(Self::DriverCaps),
             2 => Some(Self::QuerySegment),
+            4 => Some(Self::QuerySegment2),
+            5 => Some(Self::QuerySegment3),
+            14 => Some(Self::PageTableLevelDesc),
+            15 => Some(Self::PhysicalAdapterCaps),
             24 => Some(Self::QuerySegment4),
+            25 => Some(Self::DriverCapsExt),
+            26 => Some(Self::Wddm27Caps),
+            27 => Some(Self::Wddm30Caps),
             29 => Some(Self::DdiVersion),
             31 => Some(Self::GpuMmuCaps),
+            34 => Some(Self::Wddm32Caps),
+            46 => Some(Self::NodeMetadata),
             _ => None,
         }
     }
@@ -130,8 +148,9 @@ pub const NVL_ESC_STATUS_SUCCESS: u32 = 1;
 /// `DeviceIoControl` code sent by `nvcuda64.dll` (`0x18028517b`) to `\\.\NvAdminDevice`.
 pub const IOCTL_NV_ADMIN_ESCAPE: u32 = 0x08DE_0008;
 
-/// REA-verified `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) layout constants (`621.47` `nvcuda64.dll` `0x180494d81`).
+/// REA-verified `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) layout constants (`621.47` R620 & `582.78` R580).
 pub const UMDRIVERPRIVATE_SIZE_621: usize = 0xCDF8;
+pub const UMDRIVERPRIVATE_SIZE_582: usize = 0xC115;
 pub const UMDRIVERPRIVATE_COMPACT_SIZE: usize = 0x040D;
 pub const UMDRIVERPRIVATE_VERSION_1_4: u32 = 0x0001_0004;
 pub const UMDRIVERPRIVATE_OFF_ADAPTER_ID: usize = 0x001C;
@@ -1307,6 +1326,150 @@ mod tests {
         assert_eq!(size_of::<KmdCudaSyncObj>(), 0x18);
         assert_eq!(size_of::<KmdCudaP2pCaps>(), 0x08);
         assert_eq!(size_of::<CommonProcessAdapterInfo>(), 0xac);
+    }
+
+    #[test]
+    fn wave12_umd_private_data_and_query_adapter_info_codecs() {
+        assert_eq!(size_of::<UmdPrivateAllocData>(), 0x28);
+        let a = UmdPrivateAllocData {
+            magic: NVL_ESC_SIGNATURE,
+            umd_kind: UmdClientKind::Direct3D12 as u32,
+            size_bytes: 0x10_0000,
+            width: 3840,
+            height: 2160,
+            pitch: 15360,
+            format: 28,
+            flags: 0x3,
+            prefer_vram: 1,
+        };
+        let mut raw_a = [0u8; UmdPrivateAllocData::SIZE];
+        a.encode(&mut raw_a).unwrap();
+        assert_eq!(UmdPrivateAllocData::decode(&raw_a).unwrap(), a);
+
+        assert_eq!(size_of::<QueryGpuMmuCaps>(), 0x20);
+        let mmu = QueryGpuMmuCaps {
+            flags: 0x07,
+            va_bit_count: 57,
+            page_table_level_count: 5,
+            sys_mem_seg_id: 1,
+            local_mem_seg_id: 2,
+            page_size_mask: 0x1f,
+            reserved: [0; 2],
+        };
+        let mut raw_m = [0u8; QueryGpuMmuCaps::SIZE];
+        mmu.encode(&mut raw_m).unwrap();
+        assert_eq!(QueryGpuMmuCaps::decode(&raw_m).unwrap(), mmu);
+    }
+}
+
+/// User-mode driver client family tagging `CreateAllocation` / `CreateContext` private driver data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum UmdClientKind {
+    Direct3D9 = 1,
+    Direct3D11 = 2,
+    Direct3D12 = 3,
+    Vulkan = 4,
+    OpenGl = 5,
+    Cuda = 6,
+    Nvenc = 7,
+}
+
+/// Clean-room UMD `CreateAllocation` private driver data codec (`0x28` B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct UmdPrivateAllocData {
+    pub magic: u32,
+    pub umd_kind: u32,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+    pub flags: u32,
+    pub prefer_vram: u32,
+}
+
+impl Wire for UmdPrivateAllocData {
+    const SIZE: usize = 0x28;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Ok(Self {
+            magic: rd(0x00),
+            umd_kind: rd(0x04),
+            size_bytes: u64::from_le_bytes(bytes[0x08..0x10].try_into().unwrap()),
+            width: rd(0x10),
+            height: rd(0x14),
+            pitch: rd(0x18),
+            format: rd(0x1c),
+            flags: rd(0x20),
+            prefer_vram: rd(0x24),
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.magic.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.umd_kind.to_le_bytes());
+        bytes[0x08..0x10].copy_from_slice(&self.size_bytes.to_le_bytes());
+        bytes[0x10..0x14].copy_from_slice(&self.width.to_le_bytes());
+        bytes[0x14..0x18].copy_from_slice(&self.height.to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&self.pitch.to_le_bytes());
+        bytes[0x1c..0x20].copy_from_slice(&self.format.to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&self.prefer_vram.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// WDDM `DXGK_GPUMMUCAPS` (`QueryAdapterInfoType::GpuMmuCaps = 31`, `0x20` B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct QueryGpuMmuCaps {
+    pub flags: u32,
+    pub va_bit_count: u32,
+    pub page_table_level_count: u32,
+    pub sys_mem_seg_id: u32,
+    pub local_mem_seg_id: u32,
+    pub page_size_mask: u32,
+    pub reserved: [u32; 2],
+}
+
+impl Wire for QueryGpuMmuCaps {
+    const SIZE: usize = 0x20;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Ok(Self {
+            flags: rd(0x00),
+            va_bit_count: rd(0x04),
+            page_table_level_count: rd(0x08),
+            sys_mem_seg_id: rd(0x0c),
+            local_mem_seg_id: rd(0x10),
+            page_size_mask: rd(0x14),
+            reserved: [rd(0x18), rd(0x1c)],
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        let vals = [
+            self.flags,
+            self.va_bit_count,
+            self.page_table_level_count,
+            self.sys_mem_seg_id,
+            self.local_mem_seg_id,
+            self.page_size_mask,
+            self.reserved[0],
+            self.reserved[1],
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
     }
 }
 

@@ -13,12 +13,13 @@ use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
     KmdCudaSyncObj, KmdDriverVersion, KmdNvmlTelemetry, KmdNvmlUtilization, NativeEscapeOp,
-    NvAdminIoctlHeader, NvlEscapeHeader, RmAlloc21, RmAllocContextDma2, RmAllocInlineHeader,
-    RmAllocMemory64, RmBindContextDma, RmConfigGet, RmControlInlineHeader, RmDupObject,
-    RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare, RmUnmapMemoryDma, RmVidHeapControl,
-    NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS,
-    NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT,
-    UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
+    NvAdminIoctlHeader, NvlEscapeHeader, QueryGpuMmuCaps, RmAlloc21, RmAllocContextDma2,
+    RmAllocInlineHeader, RmAllocMemory64, RmBindContextDma, RmConfigGet, RmControlInlineHeader,
+    RmDupObject, RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare, RmUnmapMemoryDma,
+    RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE,
+    NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_COMPACT_SIZE,
+    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT, UMDRIVERPRIVATE_OFF_GPU_IDS,
+    UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{NvStatus, RmAlloc, RmControl, RmFree, Wire, DRIVER_VERSION};
 
@@ -860,15 +861,20 @@ impl Default for RmServer {
     }
 }
 
-/// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`, `0xCDF8` bytes) buffer matching
-/// the header and GPU ID offsets verified in `621.47` `nvcuda64.dll` (`0x180494d81..0x180494e3a`).
+/// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer supporting BOTH
+/// R620 (`621.47`, `0xCDF8` B), R580 (`582.78`, `0xC115` B), and compact (`0x040D` B) UMDs
+/// (`nvwgf2umx.dll`, `nvoglv64.dll`, `nvd3dumx.dll`, `nvcuda64.dll`).
 pub fn fill_umdriver_private(
     identity: Option<ProbedIdentity>,
     adapter_id: u32,
     gpu_id: u32,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
-    if out.len() != UMDRIVERPRIVATE_SIZE_621 {
+    let valid_size = matches!(
+        out.len(),
+        UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582 | UMDRIVERPRIVATE_COMPACT_SIZE
+    );
+    if !valid_size {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let sig = u32::from_le_bytes(out[0x00..0x04].try_into().unwrap());
@@ -877,16 +883,71 @@ pub fn fill_umdriver_private(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
+    let out_len = out.len() as u32;
     out[0x04..0x08].copy_from_slice(&UMDRIVERPRIVATE_VERSION_1_4.to_le_bytes());
-    out[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_SIZE_621 as u32).to_le_bytes());
+    out[0x08..0x0C].copy_from_slice(&out_len.to_le_bytes());
 
     let chip_or_adapter = identity.map_or(adapter_id, |id| id.boot_id.chip_id);
     out[UMDRIVERPRIVATE_OFF_ADAPTER_ID..UMDRIVERPRIVATE_OFF_ADAPTER_ID + 4]
         .copy_from_slice(&chip_or_adapter.to_le_bytes());
-    out[UMDRIVERPRIVATE_OFF_GPU_COUNT..UMDRIVERPRIVATE_OFF_GPU_COUNT + 4]
-        .copy_from_slice(&1u32.to_le_bytes());
-    out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
-        .copy_from_slice(&gpu_id.to_le_bytes());
+    if out.len() >= UMDRIVERPRIVATE_OFF_GPU_IDS + 4 {
+        out[UMDRIVERPRIVATE_OFF_GPU_COUNT..UMDRIVERPRIVATE_OFF_GPU_COUNT + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Populates `DXGK_GPUMMUCAPS` (`QueryAdapterInfoType::GpuMmuCaps = 31`).
+pub fn fill_gpu_mmu_caps(identity: Option<ProbedIdentity>, out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < QueryGpuMmuCaps::SIZE {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let family = identity.map_or(crate::gpu::chip_arch::ArchFamily::Blackwell2, |id| {
+        id.arch_family
+    });
+    let cap = crate::mmu::Architecture::from_arch_family(family).capability();
+    let mmu = QueryGpuMmuCaps {
+        flags: 0x07, // ReadOnlyMemorySupported | DualPteSupported | CacheCoherent
+        va_bit_count: u32::from(cap.va_bits),
+        page_table_level_count: u32::from(cap.levels),
+        sys_mem_seg_id: 1,
+        local_mem_seg_id: 2,
+        page_size_mask: 0x1f,
+        reserved: [0; 2],
+    };
+    mmu.encode(&mut out[..QueryGpuMmuCaps::SIZE])
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+/// Populates WDDM 2.7 / 3.0 / 3.2 extended capability structs (`HwSch`, `WorkGraphs`, `Paravirt`).
+pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 4 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    out.fill(0);
+    // Advertise HwSch (bit 0) + MonitoredFence (bit 1) + GpuParavirtualization (bit 2)
+    out[0..4].copy_from_slice(&0x0000_0007u32.to_le_bytes());
+    Ok(())
+}
+
+/// Populates `DXGK_NODEMETADATA` (`Type = 46`) for engine node `node_ordinal`:
+/// 0 = 3D, 1 = Copy, 2 = VideoDecode, 3 = VideoEncode, 4 = Compute.
+pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 16 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    out.fill(0);
+    // DXGK_ENGINE_TYPE: 1=3D, 2=VideoDecode, 3=VideoEncode, 5=Copy, 7=Compute
+    let eng_type: u32 = match node_ordinal {
+        0 => 1,
+        1 => 5,
+        2 => 2,
+        3 => 3,
+        _ => 7,
+    };
+    out[0..4].copy_from_slice(&eng_type.to_le_bytes());
     Ok(())
 }
 
@@ -1554,10 +1615,11 @@ mod tests {
             gsp_firmware: Some("gsp_ga10x.bin"),
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
+        let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
         let gv100 = ProbedIdentity {
             boot0: gv100_boot0,
-            boot42: 0,
-            boot_id: BootId::decode(gv100_boot0, 0),
+            boot42: gv100_boot42,
+            boot_id: BootId::decode(gv100_boot0, gv100_boot42),
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
@@ -2035,5 +2097,78 @@ mod tests {
             let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
             assert_eq!(rsp.status, NvStatus::OK.0, "control {c:#x} failed");
         }
+    }
+
+    #[test]
+    fn wave12_umd_handshakes_d3d12_vulkan_cuda_nvenc_dual_r620_and_r580() {
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: BootId::decode(0, gb202_boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
+        let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
+        let gv100 = ProbedIdentity {
+            boot0: gv100_boot0,
+            boot42: gv100_boot42,
+            boot_id: BootId::decode(gv100_boot0, gv100_boot42),
+            arch_family: ArchFamily::Volta,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: None,
+        };
+
+        // 1. D3D12 (nvwgf2umx.dll) / Vulkan (nvoglv64.dll) R620 0xCDF8 handshake
+        let mut r620_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        r620_buf[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        r620_buf[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
+        fill_umdriver_private(Some(gb202), 1, 0x0100, &mut r620_buf).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(r620_buf[0x08..0x0c].try_into().unwrap()) as usize,
+            UMDRIVERPRIVATE_SIZE_621
+        );
+        assert_eq!(
+            u32::from_le_bytes(r620_buf[0x1c..0x20].try_into().unwrap()),
+            0x1b2
+        );
+
+        // 2. R580 (582.78) 0xC115 handshake on GV100
+        let mut r580_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+        r580_buf[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        r580_buf[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
+        fill_umdriver_private(Some(gv100), 1, 0x0100, &mut r580_buf).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(r580_buf[0x08..0x0c].try_into().unwrap()) as usize,
+            UMDRIVERPRIVATE_SIZE_582
+        );
+        assert_eq!(
+            u32::from_le_bytes(r580_buf[0x1c..0x20].try_into().unwrap()),
+            0x140
+        );
+
+        // 3. QueryAdapterInfo GpuMmuCaps (57-bit 5-level for GB202, 49-bit 4-level for GV100) + NodeMetadata
+        let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
+        fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
+        let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+        assert_eq!(
+            (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
+            (57, 5)
+        );
+
+        fill_gpu_mmu_caps(Some(gv100), &mut mmu_raw).unwrap();
+        let mmu_gv = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+        assert_eq!(
+            (mmu_gv.va_bit_count, mmu_gv.page_table_level_count),
+            (49, 4)
+        );
+
+        let mut node_raw = [0u8; 16];
+        fill_node_metadata(0, &mut node_raw).unwrap();
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
+        fill_node_metadata(3, &mut node_raw).unwrap();
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 3); // VideoEncode
     }
 }

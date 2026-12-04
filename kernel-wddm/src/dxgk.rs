@@ -1,6 +1,6 @@
 //! WDDM 3.3 display miniport DDI (`displib!DxgkInitialize` + `DRIVER_INITIALIZATION_DATA` + `DxgkDdi*`).
 //!
-//! All 29 wired `DRIVER_INITIALIZATION_DATA` callback offsets (`0x608` B, `Version = 0x11007`) and
+//! All 56 wired `DRIVER_INITIALIZATION_DATA` callback offsets (`0x608` B, `Version = 0x11007`) and
 //! `DxgkInitialize` IOCTL handshakes are verified via REA (`[A]`) against `621.47` `nvlddmkm.sys`
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
@@ -19,7 +19,8 @@ use core::mem::{offset_of, size_of};
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM3_3,
-    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_SIZE_621,
+    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
+    UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -27,8 +28,8 @@ use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::mmu::Aperture;
 use nv_win_core::rmapi::{
-    dispatch_escape, fill_driver_caps_baseline, fill_query_segment4_header, fill_umdriver_private,
-    RmServer,
+    dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
+    fill_query_segment4_header, fill_umdriver_private, fill_wddm_ext_caps, RmServer,
 };
 use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
 
@@ -588,8 +589,14 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_destroy_device: Option<unsafe extern "system" fn(Pvoid) -> NtStatusRaw>,
     /// `+0x198` (slot 51): `DxgkDdiOpenAllocation` (`0x14188fb70`)
     pub dxgk_ddi_open_allocation: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x1a0..+0x1c8`: `CloseAllocation` .. `DestroyOverlay` (6 slots)
-    pub _reserved_1a0_1d0: [Pvoid; 6],
+    /// `+0x1a0` (slot 52): `DxgkDdiCloseAllocation`
+    pub _reserved_1a0: Pvoid,
+    /// `+0x1a8` (slot 53): `DxgkDdiRender` (`0x141893280`)
+    pub dxgk_ddi_render: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x1b0` (slot 54): `DxgkDdiPresent` (`0x141890880`)
+    pub dxgk_ddi_present: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x1b8..+0x1c8`: `UpdateOverlay`, `FlipOverlay`, `DestroyOverlay` (3 slots)
+    pub _reserved_1b8_1d0: [Pvoid; 3],
     /// `+0x1d0` (slot 58): `DxgkDdiCreateContext` (`0x14188a360`)
     pub dxgk_ddi_create_context:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateContext) -> NtStatusRaw>,
@@ -641,8 +648,13 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_submit_command_to_hw_queue: Option<
         unsafe extern "system" fn(Pvoid, *const DxgkArgSubmitCommandToHwQueue) -> NtStatusRaw,
     >,
-    /// `+0x398..+0x428`: WDDM 2.4–2.5 slots (19 slots)
-    pub _reserved_398_430: [Pvoid; 19],
+    /// `+0x398` (slot 115): `DxgkDdiUpdateHwContextState`
+    pub _reserved_398: Pvoid,
+    /// `+0x3a0` (slot 116): `DxgkDdiPresentToHwQueue` (`0x14189ad20`)
+    pub dxgk_ddi_present_to_hw_queue:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3a8..+0x428`: WDDM 2.4–2.5 slots (17 slots)
+    pub _reserved_3a8_430: [Pvoid; 17],
     /// `+0x430` (slot 134): `DxgkDdiSignalMonitoredFence` (`0x140e09430`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
@@ -729,6 +741,8 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3) == 0x4c8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_destroy_device) == 0x190);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_open_allocation) == 0x198);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_render) == 0x1a8);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_present) == 0x1b0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_create_context) == 0x1d0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_destroy_context) == 0x1d8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_submit_command_virtual) == 0x2d0);
@@ -746,6 +760,7 @@ const _: () = {
             dxgk_ddi_submit_command_to_hw_queue
         ) == 0x390
     );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_present_to_hw_queue) == 0x3a0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_signal_monitored_fence) == 0x430);
 
     assert!(offset_of!(DxgkInterface, device_handle) == 0x08);
@@ -827,6 +842,8 @@ impl DriverInitializationData {
             table.dxgk_ddi_control_interrupt3 = Some(dxgk_ddi_control_interrupt3);
             table.dxgk_ddi_destroy_device = Some(dxgk_ddi_destroy_device);
             table.dxgk_ddi_open_allocation = Some(dxgk_ddi_open_allocation);
+            table.dxgk_ddi_render = Some(dxgk_ddi_render);
+            table.dxgk_ddi_present = Some(dxgk_ddi_present);
             table.dxgk_ddi_create_context = Some(dxgk_ddi_create_context);
             table.dxgk_ddi_destroy_context = Some(dxgk_ddi_destroy_context);
             table.dxgk_ddi_submit_command_virtual = Some(dxgk_ddi_submit_command_virtual);
@@ -839,6 +856,7 @@ impl DriverInitializationData {
             table.dxgk_ddi_create_hw_queue = Some(dxgk_ddi_create_hw_queue);
             table.dxgk_ddi_destroy_hw_queue = Some(dxgk_ddi_destroy_hw_queue);
             table.dxgk_ddi_submit_command_to_hw_queue = Some(dxgk_ddi_submit_command_to_hw_queue);
+            table.dxgk_ddi_present_to_hw_queue = Some(dxgk_ddi_present_to_hw_queue);
             table.dxgk_ddi_signal_monitored_fence = Some(dxgk_ddi_signal_monitored_fence);
         }
     }
@@ -1393,8 +1411,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     let q = unsafe { &mut *query };
     match QueryAdapterInfoType::from_raw(q.r#type) {
         Some(QueryAdapterInfoType::UmDriverPrivate) => {
-            if q.output_data.is_null() || (q.output_data_size as usize) != UMDRIVERPRIVATE_SIZE_621
-            {
+            let valid_size = matches!(
+                q.output_data_size as usize,
+                UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582 | UMDRIVERPRIVATE_COMPACT_SIZE
+            );
+            if q.output_data.is_null() || !valid_size {
                 return NtStatus::INVALID_PARAMETER.raw();
             }
             let out = unsafe {
@@ -1423,7 +1444,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
             }
         }
-        Some(QueryAdapterInfoType::QuerySegment4) => {
+        Some(
+            QueryAdapterInfoType::QuerySegment
+            | QueryAdapterInfoType::QuerySegment2
+            | QueryAdapterInfoType::QuerySegment3
+            | QueryAdapterInfoType::QuerySegment4,
+        ) => {
             if q.output_data.is_null() || q.output_data_size == 0 {
                 return NtStatus::INVALID_PARAMETER.raw();
             }
@@ -1434,6 +1460,63 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 )
             };
             match fill_query_segment4_header(out) {
+                Ok(()) => NtStatus::SUCCESS.raw(),
+                Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+            }
+        }
+        Some(QueryAdapterInfoType::GpuMmuCaps) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(
+                    q.output_data.cast::<u8>(),
+                    q.output_data_size as usize,
+                )
+            };
+            match fill_gpu_mmu_caps(ctx.adapter.identity, out) {
+                Ok(()) => NtStatus::SUCCESS.raw(),
+                Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+            }
+        }
+        Some(
+            QueryAdapterInfoType::PageTableLevelDesc
+            | QueryAdapterInfoType::PhysicalAdapterCaps
+            | QueryAdapterInfoType::DriverCapsExt
+            | QueryAdapterInfoType::Wddm27Caps
+            | QueryAdapterInfoType::Wddm30Caps
+            | QueryAdapterInfoType::Wddm32Caps,
+        ) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(
+                    q.output_data.cast::<u8>(),
+                    q.output_data_size as usize,
+                )
+            };
+            match fill_wddm_ext_caps(out) {
+                Ok(()) => NtStatus::SUCCESS.raw(),
+                Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+            }
+        }
+        Some(QueryAdapterInfoType::NodeMetadata) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let node_ordinal = if !q.input_data.is_null() && q.input_data_size >= 4 {
+                unsafe { *q.input_data.cast::<u32>() }
+            } else {
+                0
+            };
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(
+                    q.output_data.cast::<u8>(),
+                    q.output_data_size as usize,
+                )
+            };
+            match fill_node_metadata(node_ordinal, out) {
                 Ok(()) => NtStatus::SUCCESS.raw(),
                 Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
             }
@@ -1550,6 +1633,30 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
 
 unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid) -> NtStatusRaw {
     if h_device.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_render(h_context: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if h_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if h_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
+    h_hw_queue: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     NtStatus::SUCCESS.raw()

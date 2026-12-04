@@ -16,9 +16,11 @@ pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod nvlink;
+pub mod ofa_nvjpg;
 pub mod rc_watchdog;
 pub mod rtd3_pm;
 pub mod sync_timeline;
+pub mod video_falcon;
 
 use crate::hardware;
 use chip_arch::{ArchFamily, BootId, NV_PMC_BOOT_0, NV_PMC_BOOT_42};
