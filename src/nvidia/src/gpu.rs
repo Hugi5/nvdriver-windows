@@ -12,6 +12,8 @@ pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
+pub mod rc_watchdog;
+pub mod sync_timeline;
 
 use crate::hardware;
 use chip_arch::{ArchFamily, BootId, NV_PMC_BOOT_0, NV_PMC_BOOT_42};

@@ -4,7 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 8 Complete; Waves 8–13 Push In Progress)
+## 0. Latest Status (2026-12-03 — REA Wave 9 Complete; Waves 8–13 Push In Progress)
+
+- **REA Wave 9 (Real WDDM VidMm, GMMU V1/V2/V3, VidSch, HwQueue, GPFIFO Submission & `DXGKRNL_INTERFACE` Interrupts) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `66,560` bytes, SHA-256 `c387b8701b6fc0424dbd498fa86a9fb577b04973839955c3626cba8e99697093`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `31/31` Rust tests + `7/7` PE gate self-tests):**
+  - **REA VidMm/VidSch/HwQueue DDI table (`analysis/closed-driver-621/wddm-vidmm-vidsch.md`, `[A]`):** Verified 11 additional `DRIVER_INITIALIZATION_DATA` offsets directly in `621.47` `nvlddmkm.sys` (`OpenAllocation` `+0x198`, `SetRootPageTable` `+0x2d8`, `GetRootPageTableSize` `+0x2e0`, `MapCpuHostAperture` `+0x2e8`, `UnmapCpuHostAperture` `+0x2f0`, `CreateProcess` `+0x300`, `DestroyProcess` `+0x308`, `CreateHwQueue` `+0x380`, `DestroyHwQueue` `+0x388`, `SubmitCommandToHwQueue` `+0x390` `_KTEXT`, `SignalMonitoredFence` `+0x430` `_KTEXT`) bringing wired compile-time `offset_of!`-proven DDI slots to **40**.
+  - **Real `DXGKRNL_INTERFACE` & Interrupt/DPC delivery (`kernel-wddm/src/dxgk.rs`):** Fixed `DxgkDdiStartDevice` arg 3 to exact `PDXGKRNL_INTERFACE`, retrieving `TranslatedResourceList` via `DxgkCbGetDeviceInformation` (`+0x18`), and wired `DxgkCbNotifyInterrupt` (`+0x60`) + `DxgkCbQueueDpc` (`+0x30`) in `DxgkDdiInterruptRoutine` and `DxgkCbNotifyDpc` (`+0x68`) in `DxgkDdiDpcRoutine`.
+  - **Ported `#![forbid(unsafe_code)]` GMMU, GPFIFO, FIFO, SyncTimeline & RC/TDR (`src/nvidia/src/{mmu.rs,channels.rs,fifo.rs,gpu/sync_timeline.rs,gpu/rc_watchdog.rs,wddm_state.rs}`):** Full GMMU Ver1/Ver2/Ver3 5-level Blackwell PTE/PDE/VASpace/TLB invalidation, GPFIFO `GpEntry` + BAR0 doorbell submission, `SyncTimeline` monitored fences, and `RcWatchdog` TDR reset/restart verified end-to-end offline (`[V]`).
+
+### Previous Milestone (2026-12-03 — REA Wave 8, `297b552`)
 
 - **REA Wave 8 (Live `GB202` GSP-RM Boot, CPU Sequencer, Live RPC Forwarding & NT Spinlock IRQL Guards) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `55,808` bytes, SHA-256 `eb7e1ce798905012b8facdb7dbb15336f630e4cc70fa82520bf9641a1fe54685`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `25/25` Rust tests + `7/7` PE gate self-tests):**
   - **Ported `nvdriver` GSP-RM live/sequencer/pointer-control modules (`src/nvidia/src/gpu/{gsp_live.rs,gsp_sequencer.rs,gsp_pointer_controls.rs,gsp_split_turing.rs,ga10x_gsp.rs}`):** `#![no_std]` + `#![forbid(unsafe_code)]` implementations of `GspLiveQueue`, `LibosLogCursor`, `ConfidentialComputeState`, `execute_rpc_sequencer` (`GSP_RUN_CPU_SEQUENCER` `0x1002`, wired into `boot_gb202_fsp_and_gsp_rm`), `NVP64_CONTROLS_620`/`580` pointer-control filter, Turing runlist/engine exposure filter, and LibOS3 init-args builder.

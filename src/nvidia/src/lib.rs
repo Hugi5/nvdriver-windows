@@ -3,7 +3,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod channels;
+pub mod fifo;
 pub mod gpu;
 pub mod hardware;
+pub mod mmu;
 pub mod rmapi;
 pub mod wddm_state;
