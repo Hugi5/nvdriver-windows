@@ -2,7 +2,9 @@
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
 pub mod chip_arch;
+pub mod fsp;
 pub mod gsp_boot;
+pub mod gsp_image;
 pub mod gsp_rpc;
 
 use chip_arch::{ArchFamily, BootId, NV_PMC_BOOT_0, NV_PMC_BOOT_42};

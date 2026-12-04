@@ -331,6 +331,44 @@ pub fn fill_umdriver_private(
     Ok(())
 }
 
+/// Populates baseline WDDM 3.x `DXGK_DRIVERCAPS` (`Type = 1`) matching the key capability bits
+/// verified in `nvlddmkm.sys` (`0x14195f427..0x14195f4b4`: `VirtualAddressingSupported | GpuMmuSupported`
+/// at `+0x44` bits 10..11, 64-bit DMA address ceiling at `+0x00`).
+pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 0x244 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    out.fill(0);
+    // +0x00: HighestAcceptableAddress (64-bit DMA capable)
+    out[0x00..0x08].copy_from_slice(&u64::MAX.to_le_bytes());
+    // +0x08: MaxAllocationListSlotId
+    out[0x08..0x0C].copy_from_slice(&0x1000u32.to_le_bytes());
+    // +0x0C: ApertureSegmentCommitLimit (256 MiB)
+    out[0x0C..0x10].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    // +0x40: SchedulingCaps (MultiEngineAware = bit 0)
+    out[0x40..0x44].copy_from_slice(&0x1u32.to_le_bytes());
+    // +0x44: MemoryManagementCaps (VirtualAddressingSupported bit 10 | GpuMmuSupported bit 11 = 0xC00)
+    out[0x44..0x48].copy_from_slice(&0x0000_0C00u32.to_le_bytes());
+    // +0x240: WDDM 3.x extended feature bits (bit 3 set as observed at 0x14195f434)
+    out[0x240..0x244].copy_from_slice(&0x8u32.to_le_bytes());
+    Ok(())
+}
+
+/// Populates baseline `DXGK_QUERYSEGMENTOUT4` (`Type = 24`) header (`NbSegment = 2`:
+/// segment 1 = aperture, segment 2 = local VRAM; `PagingBufferSegmentId = 1`, `PagingBufferSize = 64 KiB`).
+pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 32 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    // +0x00: NbSegment = 2 (aperture + local VRAM)
+    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
+    // +0x10: PagingBufferSegmentId = 1
+    out[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+    // +0x14: PagingBufferSize = 64 KiB
+    out[0x14..0x18].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    Ok(())
+}
+
 /// Stateless/top-level escape entry point for `DxgkDdiEscape` (dispatches both `NVDA` and `NVWN`).
 pub fn dispatch_escape(
     server: &mut RmServer,

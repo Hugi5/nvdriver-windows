@@ -1,0 +1,300 @@
+//! FSP Chain-of-Trust boot of GSP-FMC on Blackwell 2 (`GB202` RTX 5090..`GB207`).
+//!
+//! Ported cleanly from `nvdriver/src/nvidia/src/gpu/fsp.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`)
+//! over `crate::gpu::MmioAccess`.
+
+use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::gsp_rpc::mctp_create_nvdm_header;
+use crate::gpu::MmioAccess;
+use nv_win_abi::NvStatus;
+
+/// `NV_THERM_I2CS_SCRATCH_FSP_BOOT_COMPLETE` (GB202).
+pub const THERM_FSP_BOOT_COMPLETE: u32 = 0x00ad_00bc;
+pub const FSP_BOOT_SUCCESS: u32 = 0xff;
+/// `NV_PGSP_FALCON_HWCFG2`.
+pub const NV_PGSP_FALCON_HWCFG2: u32 = 0x0011_00f4;
+
+/// RM channel 0 FSP EMEM & queue doorbell registers.
+pub const FSP_EMEMC: u32 = 0x008f_2ac0;
+pub const FSP_EMEMD: u32 = 0x008f_2ac4;
+pub const FSP_QUEUE_HEAD: u32 = 0x008f_2c00;
+pub const FSP_QUEUE_TAIL: u32 = 0x008f_2c04;
+pub const FSP_MSGQ_HEAD: u32 = 0x008f_2c80;
+pub const FSP_MSGQ_TAIL: u32 = 0x008f_2c84;
+pub const FSP_SCRATCH_GROUP_2: u32 = 0x008f_0320;
+const EMEMC_AINCW: u32 = 1 << 24;
+const EMEMC_AINCR: u32 = 1 << 25;
+
+/// `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (GB20x).
+pub const FBHUB0_FLUSH_SYSMEM_LO: u32 = 0x008a_1d58;
+pub const FBHUB0_FLUSH_SYSMEM_HI: u32 = 0x008a_1d5c;
+
+pub const FSP_CHANNEL_BYTES: usize = 1024;
+const MCTP_SINGLE_PACKET: u32 = 0xc000_0000;
+const NVDM_TYPE_COT: u8 = 0x14;
+const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
+
+const COT_BYTES: usize = 860;
+pub const COT_PACKET_BYTES: usize = 8 + COT_BYTES;
+const COT_VERSION: u32 = 2;
+const HASH_BYTES: usize = 48;
+const PUBLIC_KEY_BYTES: usize = 97;
+const SIGNATURE_BYTES: usize = 96;
+
+pub const FMC_ARGS_BYTES: usize = 88;
+const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
+pub const FRTS_BYTES: u32 = 0x10_0000;
+const FB_END_RESERVE: u64 = 0x22_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FspError {
+    Truncated,
+    Unsupported,
+    BadLayout,
+}
+
+pub const fn boots_through_fsp(arch: ArchFamily) -> bool {
+    matches!(arch, ArchFamily::Blackwell2)
+}
+
+pub const fn frts_offset_from_fb_end(pmu_reserved: u64) -> u64 {
+    let off = FB_END_RESERVE + pmu_reserved;
+    if pmu_reserved == 0 {
+        off
+    } else {
+        (off + 0x1f_ffff) & !0x1f_ffff
+    }
+}
+
+/// Parsed ELF32 GSP-FMC container (`image`, `hash`, `publickey`, `signature`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fmc<'a> {
+    pub image: &'a [u8],
+    pub hash: &'a [u8],
+    pub public_key: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+fn rd32(b: &[u8], off: usize) -> Result<u32, FspError> {
+    let end = off.checked_add(4).ok_or(FspError::Truncated)?;
+    let s = b.get(off..end).ok_or(FspError::Truncated)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn name_is(strings: &[u8], off: usize, want: &[u8]) -> bool {
+    let Some(end) = off.checked_add(want.len() + 1) else {
+        return false;
+    };
+    let Some(got) = strings.get(off..end) else {
+        return false;
+    };
+    got[want.len()] == 0 && want.iter().zip(got).all(|(a, b)| a == b)
+}
+
+/// Parses an ELF32 FMC image into `(image, hash, public_key, signature)`.
+pub fn parse_fmc(elf: &[u8]) -> Result<Fmc<'_>, FspError> {
+    if rd32(elf, 0)? != 0x464c_457f || (rd32(elf, 4)? & 0xffff) != 0x0101 {
+        return Err(FspError::Unsupported);
+    }
+    let shoff = rd32(elf, 32)? as usize;
+    let shentsize = (rd32(elf, 44)? >> 16) as usize;
+    let shnum = (rd32(elf, 48)? & 0xffff) as usize;
+    let shstrndx = (rd32(elf, 48)? >> 16) as usize;
+    if shentsize < 40 || shstrndx >= shnum {
+        return Err(FspError::BadLayout);
+    }
+    let header = |i: usize| -> Result<&[u8], FspError> {
+        let start = shoff
+            .checked_add(i * shentsize)
+            .ok_or(FspError::Truncated)?;
+        let end = start.checked_add(40).ok_or(FspError::Truncated)?;
+        elf.get(start..end).ok_or(FspError::Truncated)
+    };
+    let body = |h: &[u8]| -> Result<&[u8], FspError> {
+        let off = rd32(h, 16)? as usize;
+        let len = rd32(h, 20)? as usize;
+        let end = off.checked_add(len).ok_or(FspError::Truncated)?;
+        elf.get(off..end).ok_or(FspError::Truncated)
+    };
+    let strings = body(header(shstrndx)?)?;
+    let find = |want: &[u8]| -> Result<&[u8], FspError> {
+        for i in 1..shnum {
+            let h = header(i)?;
+            if name_is(strings, rd32(h, 0)? as usize, want) {
+                return body(h);
+            }
+        }
+        Err(FspError::BadLayout)
+    };
+    let fmc = Fmc {
+        image: find(b"image")?,
+        hash: find(b"hash")?,
+        public_key: find(b"publickey")?,
+        signature: find(b"signature")?,
+    };
+    if fmc.image.is_empty()
+        || fmc.hash.len() != HASH_BYTES
+        || fmc.public_key.len() != PUBLIC_KEY_BYTES
+        || fmc.signature.len() != SIGNATURE_BYTES
+    {
+        return Err(FspError::BadLayout);
+    }
+    Ok(fmc)
+}
+
+/// Writes the 868-byte single-packet `NVDM_TYPE_COT` Chain-of-Trust message for GB20x FSP.
+pub fn write_cot_packet(
+    out: &mut [u8],
+    fmc: &Fmc<'_>,
+    fmc_dma: u64,
+    args_dma: u64,
+    frts_from_fb_end: u64,
+) -> Result<(), FspError> {
+    if out.len() < COT_PACKET_BYTES {
+        return Err(FspError::Truncated);
+    }
+    let pkt = &mut out[..COT_PACKET_BYTES];
+    pkt.fill(0);
+    pkt[0..4].copy_from_slice(&MCTP_SINGLE_PACKET.to_le_bytes());
+    pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_COT).to_le_bytes());
+
+    let p = &mut pkt[8..COT_PACKET_BYTES];
+    p[0..4].copy_from_slice(&(COT_VERSION | ((COT_BYTES as u32) << 16)).to_le_bytes());
+    p[4..12].copy_from_slice(&fmc_dma.to_le_bytes());
+    p[24..32].copy_from_slice(&frts_from_fb_end.to_le_bytes());
+    p[32..36].copy_from_slice(&FRTS_BYTES.to_le_bytes());
+    p[36..36 + HASH_BYTES].copy_from_slice(fmc.hash);
+    p[84..84 + PUBLIC_KEY_BYTES].copy_from_slice(fmc.public_key);
+    p[468..468 + SIGNATURE_BYTES].copy_from_slice(fmc.signature);
+    p[852..860].copy_from_slice(&args_dma.to_le_bytes());
+    Ok(())
+}
+
+/// Writes the 88-byte `GSP_FMC_BOOT_PARAMS` structure.
+pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<(), FspError> {
+    if out.len() < FMC_ARGS_BYTES {
+        return Err(FspError::Truncated);
+    }
+    let dst = &mut out[..FMC_ARGS_BYTES];
+    dst.fill(0);
+    dst[8..12].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
+    dst[12..16].copy_from_slice(&256u32.to_le_bytes());
+    dst[16..24].copy_from_slice(&wpr_meta_dma.to_le_bytes());
+    dst[36..40].copy_from_slice(&1u32.to_le_bytes());
+    dst[40..44].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
+    dst[48..56].copy_from_slice(&libos_dma.to_le_bytes());
+    Ok(())
+}
+
+pub fn program_sysmem_flush(io: &mut impl MmioAccess, dma: u64) {
+    io.write32(FBHUB0_FLUSH_SYSMEM_HI, ((dma >> 32) as u32) & 0x000f_ffff);
+    io.write32(FBHUB0_FLUSH_SYSMEM_LO, dma as u32);
+}
+
+pub fn boot_complete(io: &impl MmioAccess) -> bool {
+    io.read32(THERM_FSP_BOOT_COMPLETE) == FSP_BOOT_SUCCESS
+}
+
+pub fn can_send(io: &impl MmioAccess) -> bool {
+    let head = io.read32(FSP_QUEUE_HEAD);
+    head != u32::MAX
+        && head == io.read32(FSP_QUEUE_TAIL)
+        && io.read32(FSP_MSGQ_HEAD) == io.read32(FSP_MSGQ_TAIL)
+}
+
+pub fn send(io: &mut impl MmioAccess, packet: &[u8]) -> Result<(), NvStatus> {
+    if packet.is_empty() || packet.len() > FSP_CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    io.write32(FSP_EMEMC, EMEMC_AINCW);
+    for w in packet.as_chunks::<4>().0 {
+        io.write32(FSP_EMEMD, u32::from_le_bytes(*w));
+    }
+    io.write32(FSP_QUEUE_TAIL, packet.len() as u32 - 4);
+    io.write32(FSP_QUEUE_HEAD, 0);
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FspReply {
+    pub task_id: u32,
+    pub command: u32,
+    pub error: u32,
+}
+
+pub fn take_reply(io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
+    let head = io.read32(FSP_MSGQ_HEAD);
+    let tail = io.read32(FSP_MSGQ_TAIL);
+    if head == tail {
+        return Ok(None);
+    }
+    let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
+    let mut w = [0u32; 5];
+    if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
+        io.write32(FSP_EMEMC, EMEMC_AINCR);
+        for v in &mut w {
+            *v = io.read32(FSP_EMEMD);
+        }
+    }
+    io.write32(FSP_MSGQ_TAIL, head);
+    io.write32(FSP_MSGQ_HEAD, head);
+    if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(Some(FspReply {
+        task_id: w[2],
+        command: w[3],
+        error: w[4],
+    }))
+}
+
+pub fn gsp_released(io: &impl MmioAccess) -> bool {
+    let v = io.read32(NV_PGSP_FALCON_HWCFG2);
+    v != 0 && (v & 0xffff_ff00) != 0xbadf_4100
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_gb202_cot_packet_and_fmc_args() {
+        assert!(boots_through_fsp(ArchFamily::Blackwell2));
+        assert!(!boots_through_fsp(ArchFamily::Volta));
+        assert_eq!(frts_offset_from_fb_end(0), 0x22_0000);
+        assert_eq!(frts_offset_from_fb_end(0x40_0000), 0x80_0000);
+
+        let fmc = Fmc {
+            image: &[0x90; 16],
+            hash: &[0x11; HASH_BYTES],
+            public_key: &[0x22; PUBLIC_KEY_BYTES],
+            signature: &[0x33; SIGNATURE_BYTES],
+        };
+        let mut pkt = [0u8; COT_PACKET_BYTES];
+        write_cot_packet(&mut pkt, &fmc, 0x1_0000_0000, 0x2_0000_0000, 0x22_0000).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(pkt[0..4].try_into().unwrap()),
+            MCTP_SINGLE_PACKET
+        );
+        assert_eq!(
+            u32::from_le_bytes(pkt[4..8].try_into().unwrap()),
+            mctp_create_nvdm_header(NVDM_TYPE_COT)
+        );
+        assert_eq!(
+            u64::from_le_bytes(pkt[8 + 852..8 + 860].try_into().unwrap()),
+            0x2_0000_0000
+        );
+
+        let mut args = [0u8; FMC_ARGS_BYTES];
+        write_fmc_args(&mut args, 0x3_0000_0000, 0x4_0000_0000).unwrap();
+        assert_eq!(u32::from_le_bytes(args[12..16].try_into().unwrap()), 256);
+        assert_eq!(
+            u64::from_le_bytes(args[16..24].try_into().unwrap()),
+            0x3_0000_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(args[48..56].try_into().unwrap()),
+            0x4_0000_0000
+        );
+    }
+}

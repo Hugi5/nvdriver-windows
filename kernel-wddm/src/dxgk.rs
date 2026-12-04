@@ -3,7 +3,7 @@
 //! Layout and `DxgkInitialize` IOCTL handshake verified via REA (`[A]`) against `621.47`
 //! `nvlddmkm.sys` (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
-use crate::admin::destroy_admin_device;
+use crate::admin::{create_admin_device_and_hook, destroy_admin_device};
 use crate::nt::{
     CmResourceList, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag, FileObject,
     IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock, IofCallDriver, KEvent,
@@ -20,7 +20,10 @@ use nv_win_abi::wddm::{
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::GpuAdapter;
-use nv_win_core::rmapi::{dispatch_escape, fill_umdriver_private, RmServer};
+use nv_win_core::rmapi::{
+    dispatch_escape, fill_driver_caps_baseline, fill_query_segment4_header, fill_umdriver_private,
+    RmServer,
+};
 
 /// Kernel `dxgkrnl!DxgkInitialize` entry function returned by `\Device\DxgKrnl`
 /// internal IOCTL `0x00230047` (or fallback `0x0023003F`).
@@ -331,6 +334,12 @@ pub unsafe fn initialize_miniport_driver(
     unsafe { DriverInitializationData::init_in_place(init_data) };
     let status = unsafe { dxgk_initialize(driver_object, registry_path, init_data) };
     unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+    if status.is_success() {
+        let admin_st = unsafe { create_admin_device_and_hook(driver_object) };
+        if !admin_st.is_success() {
+            return admin_st;
+        }
+    }
     status
 }
 
@@ -455,6 +464,36 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 )
             };
             match fill_umdriver_private(ctx.adapter.identity, 1, 0x0100, out) {
+                Ok(()) => NtStatus::SUCCESS.raw(),
+                Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+            }
+        }
+        Some(QueryAdapterInfoType::DriverCaps) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(
+                    q.output_data.cast::<u8>(),
+                    q.output_data_size as usize,
+                )
+            };
+            match fill_driver_caps_baseline(out) {
+                Ok(()) => NtStatus::SUCCESS.raw(),
+                Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+            }
+        }
+        Some(QueryAdapterInfoType::QuerySegment4) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(
+                    q.output_data.cast::<u8>(),
+                    q.output_data_size as usize,
+                )
+            };
+            match fill_query_segment4_header(out) {
                 Ok(()) => NtStatus::SUCCESS.raw(),
                 Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
             }

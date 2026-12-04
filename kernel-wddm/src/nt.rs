@@ -1,7 +1,10 @@
-//! Clean-room NT kernel FFI declarations (`ntoskrnl.exe` and `HAL.dll`).
-//! All symbols here match verified PE imports observed in stock `nvlddmkm.sys`.
+//! Clean-room NT kernel FFI declarations (`ntoskrnl.exe` and `HAL.dll`) and
+//! REA-verified x64 `DRIVER_OBJECT`/`DEVICE_OBJECT`/`IRP`/`IO_STACK_LOCATION` layouts.
+//!
+//! Structural offsets verified against `621.47` `nvlddmkm.sys` (`0x141996c70`, `0x141997ed0`, `0x1461f05bd`).
 
 use core::ffi::c_void;
+use core::mem::offset_of;
 
 pub type NtStatusRaw = i32;
 pub type Handle = *mut c_void;
@@ -21,14 +24,21 @@ pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
 
-pub const DPFLTR_IHVVIDEO_ID: u32 = 82;
-pub const DPFLTR_INFO_LEVEL: u32 = 3;
+pub const IRP_MJ_CREATE: u8 = 0x00;
+pub const IRP_MJ_CLOSE: u8 = 0x02;
+pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0E;
+pub const IRP_MJ_COUNT: usize = 28;
+
+pub const IO_NO_INCREMENT: i8 = 0;
 
 /// `nvdriver-windows` pool allocation tag (`'NVWN'`).
 pub const NVWIN_POOL_TAG: u32 = u32::from_le_bytes(*b"NVWN");
 
 /// `nvdriver-windows` bugcheck code for unrecoverable Rust panic in kernel mode.
 pub const NVWIN_PANIC_BUGCHECK: u32 = 0xDEAD_4E56;
+
+/// NT `PDRIVER_DISPATCH` signature.
+pub type DriverDispatchFn = unsafe extern "system" fn(*mut DeviceObject, *mut Irp) -> NtStatusRaw;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -86,27 +96,67 @@ impl KEvent {
     }
 }
 
-/// Opaque NT `DRIVER_OBJECT`.
+/// Windows x64 `DRIVER_OBJECT` subset with exact `MajorFunction` table at `+0x70`
+/// (verified in `nvlddmkm.sys` `0x1461f05bd..0x1461f064e`).
 #[repr(C)]
 pub struct DriverObject {
-    _opaque: [u8; 0],
+    pub _header_00_70: [u8; 0x70],
+    pub major_function: [Option<DriverDispatchFn>; IRP_MJ_COUNT],
 }
 
-/// Opaque NT `DEVICE_OBJECT`.
+/// Windows x64 `DEVICE_OBJECT` subset with exact `DeviceType` at `+0x48`
+/// (verified in `nvlddmkm.sys` `0x141996c96`).
 #[repr(C)]
 pub struct DeviceObject {
-    _opaque: [u8; 0],
+    pub _header_00_48: [u8; 0x48],
+    pub device_type: u32,
+    pub _tail: [u8; 4],
 }
+
+/// Windows x64 `IO_STACK_LOCATION` subset for `IRP_MJ_DEVICE_CONTROL`
+/// (verified in `nvlddmkm.sys` `0x141997f0b` / `0x141997f24`).
+#[repr(C)]
+pub struct IoStackLocation {
+    pub major_function: u8,
+    pub minor_function: u8,
+    pub flags: u8,
+    pub control: u8,
+    pub _pad0: u32,
+    pub output_buffer_length: u32,
+    pub _pad1: u32,
+    pub input_buffer_length: u32,
+    pub _pad2: u32,
+    pub io_control_code: u32,
+    pub _pad3: u32,
+}
+
+/// Windows x64 `IRP` subset with exact `SystemBuffer` (`+0x18`), `IoStatus` (`+0x30`),
+/// and `CurrentStackLocation` (`+0xb8`, verified in `nvlddmkm.sys` `0x141996c7f`, `0x141997f72`).
+#[repr(C)]
+pub struct Irp {
+    pub _header_00_18: [u8; 0x18],
+    pub system_buffer: Pvoid,
+    pub _mid_20_30: [u8; 0x10],
+    pub io_status: IoStatusBlock,
+    pub _mid_40_b8: [u8; 0x78],
+    pub current_stack_location: *mut IoStackLocation,
+}
+
+const _: () = {
+    assert!(offset_of!(DriverObject, major_function) == 0x70);
+    assert!(offset_of!(DeviceObject, device_type) == 0x48);
+    assert!(offset_of!(IoStackLocation, major_function) == 0x00);
+    assert!(offset_of!(IoStackLocation, output_buffer_length) == 0x08);
+    assert!(offset_of!(IoStackLocation, input_buffer_length) == 0x10);
+    assert!(offset_of!(IoStackLocation, io_control_code) == 0x18);
+    assert!(offset_of!(Irp, system_buffer) == 0x18);
+    assert!(offset_of!(Irp, io_status) == 0x30);
+    assert!(offset_of!(Irp, current_stack_location) == 0xB8);
+};
 
 /// Opaque NT `FILE_OBJECT`.
 #[repr(C)]
 pub struct FileObject {
-    _opaque: [u8; 0],
-}
-
-/// Opaque NT `IRP`.
-#[repr(C)]
-pub struct Irp {
     _opaque: [u8; 0],
 }
 

@@ -2,7 +2,15 @@
 
 Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `nvdriver`.
 
-## 0. Latest Status (2026-12-03 — REA Wave 2 Complete)
+## 0. Latest Status (2026-12-03 — REA Wave 3 Complete)
+
+- **REA Wave 3 (`\Device\NvAdminDevice` `MajorFunction` hook-and-chain IRP dispatch, `DriverCaps`/`QuerySegment4`, `gsp_image` ELF64 parser verified against real `621.47` `gsp_ga10x.bin`, and `GB202` FSP Chain-of-Trust booter) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `12,800` bytes, SHA-256 `0dca6a106c71c54ba537d75056b76a97cbb74817e3b2f0818267b267e87d1218`, `ntoskrnl.exe` only (17 imports), `largest_stack: 120`, `simd_instructions: 0`, `13/13` Rust tests + `7/7` PE gate self-tests):**
+  - **Exact `DriverObject->MajorFunction` hook-and-chain (`kernel-wddm/src/admin.rs`, `kernel-wddm/src/nt.rs`):** Verified x64 NT struct offsets directly against `621.47` `nvlddmkm.sys` (`0x141996c70`, `0x141997ed0`, `0x1461f05bd`) with compile-time `offset_of!` proofs (`DriverObject+0x70`, `DeviceObject+0x48`, `Irp+0x18/+0x30/+0xb8`, `IoStackLocation+0x00/+0x08/+0x10/+0x18`). `nvwin_major_dispatch` intercepts `DeviceType == 0x90DE` (`IRP_MJ_CREATE`/`CLOSE`/`DEVICE_CONTROL(0x08DE0008)` -> `RmServer::dispatch_admin_ioctl`) and chains all other IRPs directly to `dxgkrnl`'s saved `MajorFunction[mj]`.
+  - **`DxgkDdiQueryAdapterInfo` (`Type = 1` `DriverCaps` & `Type = 24` `QuerySegment4`, `kernel-wddm/src/dxgk.rs`, `src/nvidia/src/rmapi.rs`):** Added WDDM 3.x `DriverCaps` (64-bit DMA ceiling, `VirtualAddressingSupported | GpuMmuSupported` bits 10..11 at `+0x44` verified from `nvlddmkm.sys` `0x14195f491`) and `QuerySegment4` header (`NbSegment = 2`, paging buffer segment 1).
+  - **Ported `gsp_image.rs` & verified against real `621.47` `gsp_ga10x.bin` (`src/nvidia/src/gpu/gsp_image.rs`):** Zero-allocation `#![no_std]` `#![forbid(unsafe_code)]` ELF64 parser verified live against external `C:\Users\Eric\nvdriver-ref\621.47\Display.Driver\gsp_ga10x.bin` (`.fwversion = "620.85.01"`, `.fwsignature_gb20x` `0x1000` B, `.fwsignature_gr10x` `0x1000` B, `.fwimage` `> 16 MiB`).
+  - **Ported `GB202` FSP Chain-of-Trust booter (`src/nvidia/src/gpu/fsp.rs`):** Exact `parse_fmc`, 868-byte `write_cot_packet`, 88-byte `write_fmc_args`, `program_sysmem_flush`, FSP EMEM queue `send`/`take_reply`, `boot_complete`, and `gsp_released` over `MmioAccess`.
+
+### Previous Milestone (2026-12-03 — REA Wave 2, `39d37d2`)
 
 - **REA Wave 2 (`0x0500_xxxx` RM escapes, `KMTQAITYPE_UMDRIVERPRIVATE`, `\Device\NvAdminDevice`, and `GB202` WPR2 metadata) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `11,264` bytes, SHA-256 `37f5db0b7f06910a1de66ec7f892921ab8842aef5f7af46750b0eceaec26ea62`, `largest_stack: 120`, `simd_instructions: 0`, `10/10` Rust unit/layout tests + `7/7` PE gate self-tests):**
   - **Decoded core RM `0x0500_xxxx` escapes (`src/common/abi/src/wddm.rs`, `src/nvidia/src/rmapi.rs`):** Verified `0x05000003` (`NVOS21` `RmAlloc21`), `0x0500000c` (`NVOS00` `RmFree`), `0x05000021` (`NVOS64` `RmAllocWithRights`), `0x05000024` (`NVOS54` `RmControl`), `0x05000026` (`NVOS55` `RmDupObject`), and `0x0500002c` (`NVOS57` `RmShare`) in `621.47` `nvcuda64.dll`, and implemented stateful `RmServer` + `dispatch_admin_ioctl` (`0x08DE0008`).
