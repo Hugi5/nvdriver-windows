@@ -4,7 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 12 Complete; Wave 13 Next)
+## 0. Latest Status (2026-12-03 — REA Waves 8–13 Offline Parity Push COMPLETE; Ready for Live VFIO Waves 14–15)
+
+- **REA Wave 13 (Pre-GSP Native Engine Port Maxwell -> Pascal -> Volta & Pre-VFIO Bring-Up Readiness) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `72,704` bytes, SHA-256 `18db1dc52b8bd17a61e32d928940c57e09d4a5d966af23015400b062508b92e0`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `41/41` Rust tests + `7/7` PE gate self-tests):**
+  - **Pure `#![forbid(unsafe_code)]` Pre-GSP engine pipeline (`src/nvidia/src/gpu/pre_gsp/{mod.rs,vbios_devinit.rs,mc.rs,falcon.rs,acr.rs,pmu.rs,gr.rs}`):** Ported VBIOS PCI expansion ROM + BIT Falcon Data cold-POST check (`0x2240c`), `OBJMC` engine reset/bus-master quiesce (`0x200`/`0x140`/`0x88004`), Falcon aperture helpers (`SEC2`/`PMU`/`FECS`/`GPCCS`), `OBJACR` WPR1 (`0x1fa820`/`0x1fa824`) + HS bootstrap (PMU on Maxwell, SEC2 on Pascal/Volta), LS PMU DMEM INIT queue receiver (`0x0f`), and GR FECS/GPCCS start + context-size discovery (`0x10`/`0x16`/`0x25`/`0x1a`), verified offline for `GM200`, `GP102`, `GV100` and across the full Maxwell–Rubin multi-gen matrix (`[V]`).
+  - **Multi-gen INF & VFIO bring-up tooling (`packaging/inf/nvdriver_wddm.inf`, `tools/{package_driver,capture_stock_baseline,replay_parity_suite}.ps1`):** Expanded clean-room INF across Maxwell–Blackwell/RTX 5090 with standard WDDM UMD registry slots; added clean-room packaging (`inf2cat`/`signtool`) and Wave 14–15 VFIO baseline capture / parity diff helpers.
+  - **Final offline parity report & updated status matrix (`reports/rea-waves-8-13-offline-parity.md`, `docs/PARITY_AND_UNLOCKS.md`):** Summarizes Waves 8–13 offline parity (`[A]`/`[V]`), PE hygiene metrics, **56** wired WDDM 3.3 DDIs, and exact live VFIO RTX 5090 Wave 14–15 prerequisites.
+
+### Previous Milestone (2026-12-03 — REA Wave 12, `4ffe5a0`)
 
 - **REA Wave 12 (Direct3D 11/12, Vulkan/OpenGL & NVENC/NVDEC UMD Parity) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `72,704` bytes, SHA-256 `c7ab1e9f9fc1c85f98e63ff9cedc47f9320a1aa62f0904baaf9f373f92ac2f12`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `39/39` Rust tests + `7/7` PE gate self-tests):**
   - **REA UMD `UMDRIVERPRIVATE` & `QueryAdapterInfo` contracts (`analysis/closed-driver-621/umd-d3d-vk-contracts.md`, `[A]`):** Verified `NVDA`/`NV**` + `0xCDF8` builders across `621.47` `nvwgf2umx.dll` (6), `nvoglv64.dll` (12), `nvd3dumx.dll` (6), and `nvcuda64.dll` (3), plus extended `DXGK_QUERYADAPTERINFOTYPE` (`QuerySegment*`, `GpuMmuCaps`, `PageTableLevelDesc`, `PhysicalAdapterCaps`, `DriverCapsExt`, `Wddm27/30/32Caps`, `NodeMetadata`) and `DxgkDdiRender` (`+0x1a8`) / `DxgkDdiPresent` (`+0x1b0`) / `DxgkDdiPresentToHwQueue` (`+0x3a0`) — bringing total compile-time `offset_of!`-proven WDDM 3.3 DDIs to **56**.
@@ -116,14 +123,13 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 1. Next Engineering Steps (Waves 4–7 -> Phase 2)
+## 1. Next Engineering Steps (Waves 14–15: Live VFIO RTX 5090 Bring-Up)
 
-1. **Wave 4 — Windows Coherent DMA + GSP-RM Transport Ring (`gsp_transport.rs`) & Offline `GB202` Boot Sequencer:**
-   - Implement `kernel-wddm/src/dma.rs` (`MmAllocateContiguousMemorySpecifyCache` / `MmGetPhysicalAddress` / `MmFreeContiguousMemorySpecifyCache` + 2-level radix3 page table builder) and port `src/nvidia/src/gpu/gsp_transport.rs` with an offline fake-GSP `GB202` end-to-end boot test.
-2. **Wave 5 — Complete Remaining RM (`0x0500_xxxx`) & KMD (`0x01000001`) Escape Opcodes:**
-   - REA the remaining `12` `0x0500_xxxx` opcodes and `0x01000001` in `621.47` `nvcuda64.dll` / `nvlddmkm.sys` (memory alloc, map/unmap CPU & DMA, VID heap, I2C, version check).
-3. **Wave 6 — Core RM Controls + Full Multi-Arch PCI Table (`Maxwell` -> `Rubin`) + R580 vs R620 Escape Diff:**
-   - Port core `NV0000`/`NV0080`/`NV2080` RM controls, expand `src/nvidia/src/gpu/chip_arch.rs` with full discrete PCI IDs (Maxwell–Rubin), and cross-check `582.78` vs `621.47` escape contracts.
-4. **Wave 7 — WDDM 3.3 Device / Allocation / Context / Paging / Submit / Interrupt DDI Slots:**
-   - REA exact `DRIVER_INITIALIZATION_DATA` offsets (`+0x118..+0x608`) in `621.47` `nvlddmkm.sys` and wire clean pure-Rust WDDM stubs + `DxgkDdiInterruptRoutine`/`DpcRoutine` + `StartDevice` PCI resource parsing.
-5. **Hardware Bring-Up Prep:** Install WDK `10.0.26100.0` (optional `inf2cat.exe` / `displib.lib`), attach RTX 5090 (`10DE:2B85`) via VFIO to a disposable Windows VM with KDNET WinDbg, and capture canonical stock `621.47` transcripts before first live `nvdriver_wddm.sys` load.
+1. **Prerequisites (Disposable VFIO Windows 11 VM Only):**
+   - Attach NVIDIA GeForce RTX 5090 (`PCI\VEN_10DE&DEV_2B85`) via VFIO alongside a fallback VirtIO/RDP display.
+   - Install WDK `10.0.26100.0` (`inf2cat.exe`) and attach KDNET WinDbg kernel debugging.
+   - Enable `bcdedit /set testsigning on` **strictly inside the disposable test VM** (never on the host OS).
+2. **Wave 14 — Live Stock `621.47` Baseline Capture:**
+   - Run `tools/capture_stock_baseline.ps1` under stock `621.47` inside the disposable VM to record PnP display state, `nvidia-smi -q`, telemetry CSV, and `vulkaninfo --summary`.
+3. **Wave 15 — Test-Signed `nvdriver_wddm.sys` Live Bring-Up & Side-by-Side Parity Diff:**
+   - Run `tools/package_driver.ps1 -Sign` to generate the test-signed `.cat` + `.sys` package, install inside the disposable VM, verify `DriverEntry -> DxgkInitialize -> DxgkDdiStartDevice -> FSP CoT -> GSP-RM Ready -> DWM Desktop` over KDNET, and execute `tools/replay_parity_suite.ps1 -StockBaselineDir <wave14_dir>`.
