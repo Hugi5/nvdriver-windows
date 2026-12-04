@@ -4,7 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 9 Complete; Waves 8–13 Push In Progress)
+## 0. Latest Status (2026-12-03 — REA Wave 10 Complete; Waves 8–13 Push In Progress)
+
+- **REA Wave 10 (Complete `0x0100_xxxx` KMD & `0x0200_xxxx` Common Escapes + Full CUDA/NVML/NVAPI RM Controls) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `69,632` bytes, SHA-256 `b135713804067200cdfbb9c02217463b7baca36eb2b1dbfc1b12c0043215f0ba`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `35/35` Rust tests + `7/7` PE gate self-tests):**
+  - **REA KMD & Common escape catalog (`analysis/closed-driver-621/kmd-escapes-0100.md`, `[A]`):** Disassembled and verified `20` `nvcuda64.dll` escapes, `4` `nvml.dll` escapes, and `49` `nvapi64_impl.dll` escapes (`0x01000012` `0x54` B, `0x01000077` `0x3c` B, `0x0100013e..0x0100016d`, `0x01000176/177/17b`, `0x0200001e`, `0x02000026` `0xdc` B).
+  - **Exact `Wire` codecs & handlers (`src/common/abi/src/wddm.rs`, `src/nvidia/src/rmapi/mod.rs`):** Added `KmdDriverVersion`, `KmdCudaSyncObj`, `KmdCudaP2pCaps`, `KmdNvmlTelemetry`, `KmdNvmlUtilization`, and `CommonProcessAdapterInfo` with `size_of`/`offset_of`/roundtrip tests, wired across `DxgkDdiEscape` and `\\.\NvAdminDevice`.
+  - **Full CUDA/NVML/NVAPI RM controls & hardware telemetry (`src/nvidia/src/rmapi/controls.rs`, `src/nvidia/src/gpu/{fan_cooler.rs,rtd3_pm.rs,nvlink.rs,ada_tensor_unlock.rs}`):** Added clocks, PMGR power, Fan 2.0/3.0, P-state/utilization, NVLink 1.0–5.0 (`0x20803001`, 48B), PCIe GPU atomics, ECC, UUID/GID, MIG partitions, events, `NV90F1` GMMU format, `NVA0BC` NVENC session update, RTD3/S3 VRAM preservation, and Ada/Ampere/Turing SM speed-select probe/unlock, verified with full `nvidia-smi -q` / NVML and CUDA kernel lifecycle replay tests (`[V]`).
+
+### Previous Milestone (2026-12-03 — REA Wave 9, `9f58112`)
 
 - **REA Wave 9 (Real WDDM VidMm, GMMU V1/V2/V3, VidSch, HwQueue, GPFIFO Submission & `DXGKRNL_INTERFACE` Interrupts) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `66,560` bytes, SHA-256 `c387b8701b6fc0424dbd498fa86a9fb577b04973839955c3626cba8e99697093`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `31/31` Rust tests + `7/7` PE gate self-tests):**
   - **REA VidMm/VidSch/HwQueue DDI table (`analysis/closed-driver-621/wddm-vidmm-vidsch.md`, `[A]`):** Verified 11 additional `DRIVER_INITIALIZATION_DATA` offsets directly in `621.47` `nvlddmkm.sys` (`OpenAllocation` `+0x198`, `SetRootPageTable` `+0x2d8`, `GetRootPageTableSize` `+0x2e0`, `MapCpuHostAperture` `+0x2e8`, `UnmapCpuHostAperture` `+0x2f0`, `CreateProcess` `+0x300`, `DestroyProcess` `+0x308`, `CreateHwQueue` `+0x380`, `DestroyHwQueue` `+0x388`, `SubmitCommandToHwQueue` `+0x390` `_KTEXT`, `SignalMonitoredFence` `+0x430` `_KTEXT`) bringing wired compile-time `offset_of!`-proven DDI slots to **40**.

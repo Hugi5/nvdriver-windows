@@ -38,12 +38,22 @@ pub mod cmd {
     pub const NV2080_CTRL_CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
     pub const NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING: u32 = 0x2080_0111;
     pub const NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO: u32 = 0x2080_0119;
+    pub const NV2080_CTRL_CMD_GPU_GET_GID_INFO: u32 = 0x2080_014a;
     pub const NV2080_CTRL_CMD_GPU_GET_ENGINES_V2: u32 = 0x2080_0170;
     pub const NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0175;
+    pub const NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS: u32 = 0x2080_0197;
+
+    // NV2080_CTRL_EVENT_*
+    pub const NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 
     // NV2080_CTRL_THERMAL_*
     pub const NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE: u32 = 0x2080_0504;
     pub const NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
+
+    // NV2080_CTRL_CLK_*
+    pub const NV2080_CTRL_CMD_CLK_GET_DOMAINS: u32 = 0x2080_1001;
+    pub const NV2080_CTRL_CMD_CLK_GET_INFO: u32 = 0x2080_1002;
+    pub const NV2080_CTRL_CMD_CLK_GET_PSTATES2_INFO: u32 = 0x2080_1005;
 
     // NV2080_CTRL_FIFO_*
     pub const NV2080_CTRL_CMD_FIFO_GET_INFO: u32 = 0x2080_1101;
@@ -60,10 +70,29 @@ pub mod cmd {
     // NV2080_CTRL_BUS_*
     pub const NV2080_CTRL_CMD_BUS_GET_PCI_INFO: u32 = 0x2080_1801;
     pub const NV2080_CTRL_CMD_BUS_GET_INFO_V2: u32 = 0x2080_1823;
+    pub const NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS: u32 = 0x2080_182a;
     pub const NV2080_CTRL_CMD_BUS_GET_C2C_INFO: u32 = 0x2080_182b;
+
+    // NV2080_CTRL_PERF_*
+    pub const NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+    pub const NV2080_CTRL_CMD_PERF_GET_UTILIZATION: u32 = 0x2080_2083;
+
+    // NV2080_CTRL_PMGR_* / FAN_*
+    pub const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_2604;
+    pub const NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET: u32 = 0x2080_2612;
+    pub const NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_2702;
+
+    // NV2080_CTRL_NVLINK_* / ECC_*
+    pub const NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS: u32 = 0x2080_3001;
+    pub const NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS: u32 = 0x2080_3002;
+    pub const NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_3403;
 
     // NV2080_CTRL_GSP_*
     pub const NV2080_CTRL_CMD_GSP_GET_FEATURES: u32 = 0x2080_3601;
+
+    // VASpace & NVENC session controls
+    pub const NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT: u32 = 0x90f1_0101;
+    pub const NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bc_0101;
 }
 
 /// Unlocked capability bits advertised in `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS*`.
@@ -542,6 +571,85 @@ fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+#[inline(never)]
+fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    // NV2080_CTRL_GPU_GET_GID_INFO_PARAMS: +0x00 index, +0x04 flags, +0x08 length, +0x0c data[16]
+    if params.len() < 28 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    wr32(params, 0x08, 16);
+    // Deterministic 16-byte GPU UUID derived from PCI device ID + SM count.
+    let uuid: [u8; 16] = [
+        0x4e,
+        0x56,
+        (specs.pci_device_id >> 8) as u8,
+        (specs.pci_device_id & 0xff) as u8,
+        (specs.sm_count & 0xff) as u8,
+        specs.cc_major as u8,
+        specs.cc_minor as u8,
+        specs.pcie_gen as u8,
+        0x80,
+        0x01,
+        0x10,
+        0xde,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+    ];
+    params[0x0c..0x1c].copy_from_slice(&uuid);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let sm_khz = if specs.pci_device_id == 0x2b85 {
+        2_407_000
+    } else {
+        1_530_000
+    };
+    let mem_khz = if specs.pci_device_id == 0x2b85 {
+        14_000_000
+    } else {
+        877_000
+    };
+    wr32(params, 0x00, 0x0000_0003); // GPC + MCLK domains
+    wr32(params, 0x04, sm_khz);
+    wr32(params, 0x08, mem_khz);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let (draw_mw, limit_mw) = if specs.pci_device_id == 0x2b85 {
+        (42_000, 575_000)
+    } else {
+        (38_000, 300_000)
+    };
+    wr32(params, 0x00, draw_mw);
+    wr32(params, 0x04, limit_mw);
+    wr32(params, 0x08, limit_mw);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_nvlink_caps(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
+    let profile = crate::gpu::nvlink::NvlinkProfile::for_family(family);
+    let mask = if profile.max_links == 0 {
+        0
+    } else {
+        (1u64 << profile.max_links) - 1
+    };
+    crate::gpu::nvlink::encode_caps(profile, mask, mask, params)
+}
+
 /// Dispatches core `NV0000` / `NV0080` / `NV2080` RM controls on `params` in-place.
 #[inline(never)]
 pub fn dispatch_rm_control(
@@ -624,6 +732,76 @@ pub fn dispatch_rm_control(
             wr32(params, 0, u32::from(specs.uses_gsp));
             NvStatus::OK
         }
+        cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO => handle_gpu_gid_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params.fill(0);
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION => NvStatus::OK,
+        cmd::NV2080_CTRL_CMD_CLK_GET_DOMAINS => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0x0000_0003); // GPC + MCLK
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_CLK_GET_INFO | cmd::NV2080_CTRL_CMD_CLK_GET_PSTATES2_INFO => {
+            handle_clk_info(&specs, params)
+        }
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0x07); // FETCHADD + SWAP + CAS unlocked
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0); // P0
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_PERF_GET_UTILIZATION => {
+            if params.len() < 16 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params.fill(0);
+            wr32(params, 0, 1); // 1% idle GPU util
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS
+        | cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET => handle_pmgr_power(&specs, params),
+        cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS => {
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 30); // 30% duty
+            wr32(params, 4, 1200); // 1200 RPM
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS => handle_nvlink_caps(identity, params),
+        cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS
+        | cmd::NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
+            params.fill(0);
+            NvStatus::OK
+        }
+        cmd::NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let fmt = crate::mmu::Architecture::from_arch_family(
+                identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family),
+            )
+            .capability()
+            .format;
+            wr32(params, 0, u32::from(fmt));
+            NvStatus::OK
+        }
+        cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
         _ => NvStatus::NOT_SUPPORTED,
     }
 }

@@ -138,10 +138,64 @@ pub const UMDRIVERPRIVATE_OFF_ADAPTER_ID: usize = 0x001C;
 pub const UMDRIVERPRIVATE_OFF_GPU_COUNT: usize = 0x3DF8;
 pub const UMDRIVERPRIVATE_OFF_GPU_IDS: usize = 0x3E04;
 
-/// REA-verified `escape_id` constants observed in `621.47` `nvcuda64.dll`.
+/// REA-verified `escape_id` constants observed in `621.47` `nvcuda64.dll`, `nvml.dll`, `nvapi64_impl.dll`.
 pub mod esc_id {
     /// KMD adapter info escape (`0xc0` bytes, `0x18041263c`).
     pub const KMD_ADAPTER_INFO: u32 = 0x0100_0001;
+    /// KMD driver version escape (`0x54` bytes, `nvml.dll` `0x18016939a`, `nvapi64_impl.dll` `0x18002c8bf`).
+    pub const KMD_GET_DRIVER_VERSION: u32 = 0x0100_0012;
+    /// KMD feature mask query (`0x3c` bytes, `nvapi64_impl.dll` `0x180041c50`).
+    pub const KMD_QUERY_FEATURE_MASK: u32 = 0x0100_0046;
+    /// KMD registry / feature dword query (`0x3c` bytes, `nvcuda64.dll` `0x1804c11b3`).
+    pub const KMD_GET_REGISTRY_DWORD: u32 = 0x0100_0077;
+    /// KMD Resizable BAR state query (`0x34` bytes, `nvapi64_impl.dll` `0x180041e98`).
+    pub const KMD_QUERY_REBAR_STATE: u32 = 0x0100_0080;
+    /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
+    pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
+    /// KMD WDDM caps query (`0x34` bytes, `nvcuda64.dll` `0x1804c74bf`).
+    pub const KMD_QUERY_WDDM_CAPS: u32 = 0x0100_013e;
+    /// KMD TCC mode query (`0x36` bytes, `nvcuda64.dll` `0x1804c730b`).
+    pub const KMD_QUERY_TCC_MODE: u32 = 0x0100_0140;
+    /// CUDA KMD adapter init (`0x3c` bytes, `nvcuda64.dll` `0x1803f357e`).
+    pub const KMD_CUDA_INIT_ADAPTER: u32 = 0x0100_0144;
+    /// CUDA KMD GPU VA caps (`0x38` bytes, `nvcuda64.dll` `0x1803f379b`).
+    pub const KMD_CUDA_QUERY_GPU_VA_CAPS: u32 = 0x0100_0145;
+    /// CUDA KMD sync object alloc (`0x48` bytes, `nvcuda64.dll` `0x1803f3b57`).
+    pub const KMD_CUDA_ALLOC_SYNC_OBJ: u32 = 0x0100_0146;
+    /// CUDA KMD sync object free (`0x38` bytes, `nvcuda64.dll` `0x1803f3d9b`).
+    pub const KMD_CUDA_FREE_SYNC_OBJ: u32 = 0x0100_0147;
+    /// CUDA KMD set context attr (`0x38` bytes, `nvcuda64.dll` `0x1803f4063`).
+    pub const KMD_CUDA_SET_CONTEXT_ATTR: u32 = 0x0100_0149;
+    /// CUDA KMD query engine caps (`0xcc8` bytes, `nvcuda64.dll` `0x1803f41b7`).
+    pub const KMD_CUDA_QUERY_ENGINE_CAPS: u32 = 0x0100_014a;
+    /// CUDA KMD reserve VA (`0x3c` bytes, `nvcuda64.dll` `0x1803f4c8a`).
+    pub const KMD_CUDA_RESERVE_VA: u32 = 0x0100_014d;
+    /// CUDA KMD batch map op (`0x1308` bytes, `nvcuda64.dll` `0x1803f4e7c`).
+    pub const KMD_CUDA_BATCH_MAP_OP: u32 = 0x0100_014e;
+    /// CUDA KMD API version (`0x34` bytes, `nvcuda64.dll` `0x1803f32f3`).
+    pub const KMD_CUDA_GET_API_VERSION: u32 = 0x0100_0150;
+    /// CUDA KMD static topology (`0x404d` bytes, `nvcuda64.dll` `0x1803f54d7`).
+    pub const KMD_CUDA_GET_STATIC_TOPOLOGY: u32 = 0x0100_0164;
+    /// CUDA KMD register resource (`0x44` bytes, `nvcuda64.dll` `0x1804c1ef3`).
+    pub const KMD_CUDA_REGISTER_RESOURCE: u32 = 0x0100_0165;
+    /// CUDA KMD unregister resource (`0x44` bytes, `nvcuda64.dll` `0x1804c2039`).
+    pub const KMD_CUDA_UNREGISTER_RESOURCE: u32 = 0x0100_0166;
+    /// CUDA KMD P2P caps (`0x38` bytes, `nvcuda64.dll` `0x1804c1b2f`).
+    pub const KMD_CUDA_GET_P2P_CAPS: u32 = 0x0100_016b;
+    /// CUDA KMD acquire context (`0x38` bytes, `nvcuda64.dll` `0x1804c18af`).
+    pub const KMD_CUDA_ACQUIRE_CONTEXT: u32 = 0x0100_016c;
+    /// CUDA KMD release context (`0x38` bytes, `nvcuda64.dll` `0x1804c19ef`).
+    pub const KMD_CUDA_RELEASE_CONTEXT: u32 = 0x0100_016d;
+    /// NVML KMD query power state (`0x36` bytes, `nvml.dll` `0x18016d046`).
+    pub const KMD_NVML_QUERY_POWER_STATE: u32 = 0x0100_0176;
+    /// NVML KMD telemetry snapshot (`0x78` bytes, `nvml.dll` `0x18016ce0e`).
+    pub const KMD_NVML_GET_TELEMETRY: u32 = 0x0100_0177;
+    /// NVML KMD utilization snapshot (`0x50` bytes, `nvml.dll` `0x18016cf56`).
+    pub const KMD_NVML_GET_UTILIZATION: u32 = 0x0100_017b;
+    /// Common query event state (`0x0200_001e`, `nvcuda64.dll`).
+    pub const COMMON_QUERY_EVENT_STATE: u32 = 0x0200_001e;
+    /// Common process/adapter identity (`0xdc` bytes, `nvcuda64.dll` `0x1804c6505`).
+    pub const COMMON_GET_PROCESS_ADAPTER_INFO: u32 = 0x0200_0026;
     /// `NVOS21_PARAMETERS` `NvRmAlloc` (`0x50` bytes = `0x30` hdr + 32B payload, `0x1804136e1`).
     pub const RM_ALLOC_NVOS21: u32 = 0x0500_0003;
     /// `NvRmConfigGet` / 20B payload (`0x44` bytes, `0x1804132f9`).
@@ -1194,5 +1248,328 @@ mod tests {
         let mut b20 = [0u8; RmControlInlineHeader::SIZE];
         inline_ctrl.encode(&mut b20).unwrap();
         assert_eq!(RmControlInlineHeader::decode(&b20).unwrap(), inline_ctrl);
+    }
+
+    #[test]
+    fn wave10_kmd_and_common_escape_layouts_and_roundtrips() {
+        assert_eq!(size_of::<KmdDriverVersion>(), 0x24);
+        assert_eq!(offset_of!(KmdDriverVersion, branch_major), 0x00);
+        assert_eq!(offset_of!(KmdDriverVersion, driver_string), 0x10);
+        let ver = KmdDriverVersion {
+            branch_major: 621,
+            branch_minor: 47,
+            wddm_version: 0x3300,
+            flags: 1,
+            driver_string: *b"621.47\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        };
+        let mut raw_v = [0u8; KmdDriverVersion::SIZE];
+        ver.encode(&mut raw_v).unwrap();
+        assert_eq!(KmdDriverVersion::decode(&raw_v).unwrap(), ver);
+
+        assert_eq!(size_of::<KmdNvmlTelemetry>(), 0x48);
+        assert_eq!(offset_of!(KmdNvmlTelemetry, temp_c), 0x00);
+        assert_eq!(offset_of!(KmdNvmlTelemetry, power_mw), 0x04);
+        assert_eq!(offset_of!(KmdNvmlTelemetry, fan_pct), 0x08);
+        assert_eq!(offset_of!(KmdNvmlTelemetry, sm_clock_mhz), 0x0c);
+        let tel = KmdNvmlTelemetry {
+            temp_c: 38,
+            power_mw: 42_000,
+            fan_pct: 30,
+            sm_clock_mhz: 2407,
+            mem_clock_mhz: 14000,
+            power_limit_mw: 575_000,
+            pcie_gen: 5,
+            pcie_width: 16,
+            vram_used_mb: 512,
+            vram_total_mb: 32768,
+            pstate: 0,
+            ecc_errors: 0,
+            reserved: [0; 6],
+        };
+        let mut raw_t = [0u8; KmdNvmlTelemetry::SIZE];
+        tel.encode(&mut raw_t).unwrap();
+        assert_eq!(KmdNvmlTelemetry::decode(&raw_t).unwrap(), tel);
+
+        assert_eq!(size_of::<KmdNvmlUtilization>(), 0x20);
+        let util = KmdNvmlUtilization {
+            gpu_pct: 12,
+            mem_pct: 8,
+            enc_pct: 0,
+            dec_pct: 0,
+            nvenc_sessions_max: 0xFFFF,
+            status: 0,
+            reserved: [0; 2],
+        };
+        let mut raw_u = [0u8; KmdNvmlUtilization::SIZE];
+        util.encode(&mut raw_u).unwrap();
+        assert_eq!(KmdNvmlUtilization::decode(&raw_u).unwrap(), util);
+
+        assert_eq!(size_of::<KmdCudaSyncObj>(), 0x18);
+        assert_eq!(size_of::<KmdCudaP2pCaps>(), 0x08);
+        assert_eq!(size_of::<CommonProcessAdapterInfo>(), 0xac);
+    }
+}
+
+/// `0x01000012` (`KMD_GET_DRIVER_VERSION`, `0x54` total = `0x30` hdr + `0x24` payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KmdDriverVersion {
+    pub branch_major: u32,
+    pub branch_minor: u32,
+    pub wddm_version: u32,
+    pub flags: u32,
+    pub driver_string: [u8; 20],
+}
+
+impl Wire for KmdDriverVersion {
+    const SIZE: usize = 0x24;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let mut s = [0u8; 20];
+        s.copy_from_slice(&bytes[0x10..0x24]);
+        Ok(Self {
+            branch_major: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            branch_minor: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
+            wddm_version: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
+            flags: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+            driver_string: s,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.branch_major.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.branch_minor.to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.wddm_version.to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x10..0x24].copy_from_slice(&self.driver_string);
+        Ok(())
+    }
+}
+
+/// `0x01000146` (`KMD_CUDA_ALLOC_SYNC_OBJ`, `0x48` total = `0x30` hdr + `0x18` payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KmdCudaSyncObj {
+    pub sync_handle: u32,
+    pub flags: u32,
+    pub fence_gpu_va: u64,
+    pub initial_value: u64,
+}
+
+impl Wire for KmdCudaSyncObj {
+    const SIZE: usize = 0x18;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        Ok(Self {
+            sync_handle: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            flags: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
+            fence_gpu_va: u64::from_le_bytes(bytes[0x08..0x10].try_into().unwrap()),
+            initial_value: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.sync_handle.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x08..0x10].copy_from_slice(&self.fence_gpu_va.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&self.initial_value.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// `0x0100016b` (`KMD_CUDA_GET_P2P_CAPS`, `0x38` total = `0x30` hdr + `0x08` payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KmdCudaP2pCaps {
+    pub peer_gpu_id: u32,
+    pub p2p_caps_mask: u32,
+}
+
+impl Wire for KmdCudaP2pCaps {
+    const SIZE: usize = 0x08;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        Ok(Self {
+            peer_gpu_id: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            p2p_caps_mask: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.peer_gpu_id.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.p2p_caps_mask.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// `0x01000177` (`KMD_NVML_GET_TELEMETRY`, `0x78` total = `0x30` hdr + `0x48` payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KmdNvmlTelemetry {
+    pub temp_c: u32,
+    pub power_mw: u32,
+    pub fan_pct: u32,
+    pub sm_clock_mhz: u32,
+    pub mem_clock_mhz: u32,
+    pub power_limit_mw: u32,
+    pub pcie_gen: u32,
+    pub pcie_width: u32,
+    pub vram_used_mb: u32,
+    pub vram_total_mb: u32,
+    pub pstate: u32,
+    pub ecc_errors: u32,
+    pub reserved: [u32; 6],
+}
+
+impl Wire for KmdNvmlTelemetry {
+    const SIZE: usize = 0x48;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Ok(Self {
+            temp_c: rd(0x00),
+            power_mw: rd(0x04),
+            fan_pct: rd(0x08),
+            sm_clock_mhz: rd(0x0c),
+            mem_clock_mhz: rd(0x10),
+            power_limit_mw: rd(0x14),
+            pcie_gen: rd(0x18),
+            pcie_width: rd(0x1c),
+            vram_used_mb: rd(0x20),
+            vram_total_mb: rd(0x24),
+            pstate: rd(0x28),
+            ecc_errors: rd(0x2c),
+            reserved: [rd(0x30), rd(0x34), rd(0x38), rd(0x3c), rd(0x40), rd(0x44)],
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        let vals = [
+            self.temp_c,
+            self.power_mw,
+            self.fan_pct,
+            self.sm_clock_mhz,
+            self.mem_clock_mhz,
+            self.power_limit_mw,
+            self.pcie_gen,
+            self.pcie_width,
+            self.vram_used_mb,
+            self.vram_total_mb,
+            self.pstate,
+            self.ecc_errors,
+            self.reserved[0],
+            self.reserved[1],
+            self.reserved[2],
+            self.reserved[3],
+            self.reserved[4],
+            self.reserved[5],
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// `0x0100017b` (`KMD_NVML_GET_UTILIZATION`, `0x50` total = `0x30` hdr + `0x20` payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KmdNvmlUtilization {
+    pub gpu_pct: u32,
+    pub mem_pct: u32,
+    pub enc_pct: u32,
+    pub dec_pct: u32,
+    pub nvenc_sessions_max: u32,
+    pub status: u32,
+    pub reserved: [u32; 2],
+}
+
+impl Wire for KmdNvmlUtilization {
+    const SIZE: usize = 0x20;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Ok(Self {
+            gpu_pct: rd(0x00),
+            mem_pct: rd(0x04),
+            enc_pct: rd(0x08),
+            dec_pct: rd(0x0c),
+            nvenc_sessions_max: rd(0x10),
+            status: rd(0x14),
+            reserved: [rd(0x18), rd(0x1c)],
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        let vals = [
+            self.gpu_pct,
+            self.mem_pct,
+            self.enc_pct,
+            self.dec_pct,
+            self.nvenc_sessions_max,
+            self.status,
+            self.reserved[0],
+            self.reserved[1],
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// `0x02000026` (`COMMON_GET_PROCESS_ADAPTER_INFO`, `0xdc` total = `0x30` hdr + `0xac` payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CommonProcessAdapterInfo {
+    pub adapter_id: u32,
+    pub gpu_id: u32,
+    pub chip_id: u32,
+    pub wddm_version: u32,
+    pub flags: u32,
+    pub reserved: [u32; 38],
+}
+
+impl Wire for CommonProcessAdapterInfo {
+    const SIZE: usize = 0xac;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let mut reserved = [0u32; 38];
+        for (i, slot) in reserved.iter_mut().enumerate() {
+            *slot = rd(0x14 + i * 4);
+        }
+        Ok(Self {
+            adapter_id: rd(0x00),
+            gpu_id: rd(0x04),
+            chip_id: rd(0x08),
+            wddm_version: rd(0x0c),
+            flags: rd(0x10),
+            reserved,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.adapter_id.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.gpu_id.to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.chip_id.to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self.wddm_version.to_le_bytes());
+        bytes[0x10..0x14].copy_from_slice(&self.flags.to_le_bytes());
+        for (i, v) in self.reserved.iter().enumerate() {
+            bytes[0x14 + i * 4..0x18 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
     }
 }

@@ -1,7 +1,9 @@
 //! OS-agnostic GPU adapter lifecycle and MMIO probing boundary.
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
+pub mod ada_tensor_unlock;
 pub mod chip_arch;
+pub mod fan_cooler;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gsp_boot;
@@ -12,7 +14,9 @@ pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
+pub mod nvlink;
 pub mod rc_watchdog;
+pub mod rtd3_pm;
 pub mod sync_timeline;
 
 use crate::hardware;

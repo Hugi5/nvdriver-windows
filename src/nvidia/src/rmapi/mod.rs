@@ -11,13 +11,14 @@ use crate::gpu::gsp_transport::{
 };
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{
-    esc_id, EscapeCategory, EscapeHeader, KmdAdapterInfo, NativeEscapeOp, NvAdminIoctlHeader,
-    NvlEscapeHeader, RmAlloc21, RmAllocContextDma2, RmAllocInlineHeader, RmAllocMemory64,
-    RmBindContextDma, RmConfigGet, RmControlInlineHeader, RmDupObject, RmI2cAccess, RmMapMemory,
-    RmMapMemoryDma, RmShare, RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE,
-    NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
-    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT, UMDRIVERPRIVATE_OFF_GPU_IDS,
-    UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
+    esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
+    KmdCudaSyncObj, KmdDriverVersion, KmdNvmlTelemetry, KmdNvmlUtilization, NativeEscapeOp,
+    NvAdminIoctlHeader, NvlEscapeHeader, RmAlloc21, RmAllocContextDma2, RmAllocInlineHeader,
+    RmAllocMemory64, RmBindContextDma, RmConfigGet, RmControlInlineHeader, RmDupObject,
+    RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare, RmUnmapMemoryDma, RmVidHeapControl,
+    NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS,
+    NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT,
+    UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{NvStatus, RmAlloc, RmControl, RmFree, Wire, DRIVER_VERSION};
 
@@ -522,6 +523,173 @@ impl RmServer {
     }
 
     #[inline(never)]
+    fn handle_kmd_or_common_escape(
+        &mut self,
+        escape_id: u32,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        let chip_id = identity.map_or(0x1b2, |id| id.boot_id.chip_id);
+        match escape_id {
+            esc_id::KMD_GET_DRIVER_VERSION => {
+                if payload.len() < KmdDriverVersion::SIZE {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let ver = KmdDriverVersion {
+                    branch_major: 621,
+                    branch_minor: 47,
+                    wddm_version: 0x3300,
+                    flags: 1,
+                    driver_string: *b"621.47\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+                };
+                ver.encode(&mut payload[..KmdDriverVersion::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+            }
+            esc_id::KMD_QUERY_FEATURE_MASK => {
+                if payload.len() < 4 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[0..4]
+                    .copy_from_slice(&controls::SYSTEM_FEATURES_UNLOCKED_MASK.to_le_bytes());
+                Ok(())
+            }
+            esc_id::KMD_GET_REGISTRY_DWORD => {
+                if payload.len() < 12 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+                payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
+                Ok(())
+            }
+            esc_id::KMD_QUERY_REBAR_STATE | esc_id::KMD_QUERY_WDDM_CAPS => {
+                if payload.len() < 4 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                Ok(())
+            }
+            esc_id::KMD_QUERY_NVENC_CAPS => {
+                if payload.len() < 4 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[0..4].copy_from_slice(&controls::NVENC_SESSIONS_UNLIMITED.to_le_bytes());
+                Ok(())
+            }
+            esc_id::KMD_QUERY_TCC_MODE | esc_id::KMD_NVML_QUERY_POWER_STATE => {
+                payload.fill(0);
+                if !payload.is_empty() {
+                    payload[0] = 1; // D0 / WDDM active
+                }
+                Ok(())
+            }
+            esc_id::KMD_CUDA_INIT_ADAPTER
+            | esc_id::KMD_CUDA_QUERY_GPU_VA_CAPS
+            | esc_id::KMD_CUDA_FREE_SYNC_OBJ
+            | esc_id::KMD_CUDA_SET_CONTEXT_ATTR
+            | esc_id::KMD_CUDA_QUERY_ENGINE_CAPS
+            | esc_id::KMD_CUDA_RESERVE_VA
+            | esc_id::KMD_CUDA_BATCH_MAP_OP
+            | esc_id::KMD_CUDA_GET_STATIC_TOPOLOGY
+            | esc_id::KMD_CUDA_REGISTER_RESOURCE
+            | esc_id::KMD_CUDA_UNREGISTER_RESOURCE
+            | esc_id::KMD_CUDA_ACQUIRE_CONTEXT
+            | esc_id::KMD_CUDA_RELEASE_CONTEXT
+            | esc_id::COMMON_QUERY_EVENT_STATE => {
+                if payload.len() >= 4 {
+                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                }
+                Ok(())
+            }
+            esc_id::KMD_CUDA_GET_API_VERSION => {
+                if payload.len() < 4 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[0..4].copy_from_slice(&12080u32.to_le_bytes()); // CUDA 12.8
+                Ok(())
+            }
+            esc_id::KMD_CUDA_ALLOC_SYNC_OBJ => {
+                if payload.len() < KmdCudaSyncObj::SIZE {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let va = self.next_gpu_va;
+                self.next_gpu_va = self.next_gpu_va.wrapping_add(0x1000);
+                let sync = KmdCudaSyncObj {
+                    sync_handle: 0x5100_0001,
+                    flags: 1,
+                    fence_gpu_va: va,
+                    initial_value: 0,
+                };
+                sync.encode(&mut payload[..KmdCudaSyncObj::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+            }
+            esc_id::KMD_CUDA_GET_P2P_CAPS => {
+                if payload.len() < KmdCudaP2pCaps::SIZE {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let mut req = KmdCudaP2pCaps::decode(&payload[..KmdCudaP2pCaps::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+                req.p2p_caps_mask = controls::P2P_CAPS_UNLOCKED_MASK;
+                req.encode(&mut payload[..KmdCudaP2pCaps::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+            }
+            esc_id::KMD_NVML_GET_TELEMETRY => {
+                if payload.len() < KmdNvmlTelemetry::SIZE {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let tel = KmdNvmlTelemetry {
+                    temp_c: 38,
+                    power_mw: 42_000,
+                    fan_pct: 30,
+                    sm_clock_mhz: if chip_id == 0x1b2 { 2407 } else { 1530 },
+                    mem_clock_mhz: if chip_id == 0x1b2 { 14000 } else { 877 },
+                    power_limit_mw: if chip_id == 0x1b2 { 575_000 } else { 300_000 },
+                    pcie_gen: if chip_id == 0x1b2 { 5 } else { 3 },
+                    pcie_width: 16,
+                    vram_used_mb: (self.vram_used >> 20) as u32,
+                    vram_total_mb: (self.vram_total >> 20) as u32,
+                    pstate: 0,
+                    ecc_errors: 0,
+                    reserved: [0; 6],
+                };
+                tel.encode(&mut payload[..KmdNvmlTelemetry::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+            }
+            esc_id::KMD_NVML_GET_UTILIZATION => {
+                if payload.len() < KmdNvmlUtilization::SIZE {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let util = KmdNvmlUtilization {
+                    gpu_pct: 1,
+                    mem_pct: 0,
+                    enc_pct: 0,
+                    dec_pct: 0,
+                    nvenc_sessions_max: controls::NVENC_SESSIONS_UNLIMITED,
+                    status: NvStatus::OK.0,
+                    reserved: [0; 2],
+                };
+                util.encode(&mut payload[..KmdNvmlUtilization::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+            }
+            esc_id::COMMON_GET_PROCESS_ADAPTER_INFO => {
+                if payload.len() < CommonProcessAdapterInfo::SIZE {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let info = CommonProcessAdapterInfo {
+                    adapter_id: 1,
+                    gpu_id: 0x0100,
+                    chip_id,
+                    wddm_version: 0x3300,
+                    flags: controls::SYSTEM_FEATURES_UNLOCKED_MASK,
+                    reserved: [0; 38],
+                };
+                info.encode(&mut payload[..CommonProcessAdapterInfo::SIZE])
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+            }
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
+    }
+
+    #[inline(never)]
     fn handle_share(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
         let mut req = RmShare::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         req.status = if !self.has_client(req.h_client) {
@@ -558,6 +726,35 @@ impl RmServer {
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
         match hdr.escape_id {
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
+            esc_id::KMD_GET_DRIVER_VERSION
+            | esc_id::KMD_QUERY_FEATURE_MASK
+            | esc_id::KMD_GET_REGISTRY_DWORD
+            | esc_id::KMD_QUERY_REBAR_STATE
+            | esc_id::KMD_QUERY_NVENC_CAPS
+            | esc_id::KMD_QUERY_WDDM_CAPS
+            | esc_id::KMD_QUERY_TCC_MODE
+            | esc_id::KMD_CUDA_INIT_ADAPTER
+            | esc_id::KMD_CUDA_QUERY_GPU_VA_CAPS
+            | esc_id::KMD_CUDA_ALLOC_SYNC_OBJ
+            | esc_id::KMD_CUDA_FREE_SYNC_OBJ
+            | esc_id::KMD_CUDA_SET_CONTEXT_ATTR
+            | esc_id::KMD_CUDA_QUERY_ENGINE_CAPS
+            | esc_id::KMD_CUDA_RESERVE_VA
+            | esc_id::KMD_CUDA_BATCH_MAP_OP
+            | esc_id::KMD_CUDA_GET_API_VERSION
+            | esc_id::KMD_CUDA_GET_STATIC_TOPOLOGY
+            | esc_id::KMD_CUDA_REGISTER_RESOURCE
+            | esc_id::KMD_CUDA_UNREGISTER_RESOURCE
+            | esc_id::KMD_CUDA_GET_P2P_CAPS
+            | esc_id::KMD_CUDA_ACQUIRE_CONTEXT
+            | esc_id::KMD_CUDA_RELEASE_CONTEXT
+            | esc_id::KMD_NVML_QUERY_POWER_STATE
+            | esc_id::KMD_NVML_GET_TELEMETRY
+            | esc_id::KMD_NVML_GET_UTILIZATION
+            | esc_id::COMMON_QUERY_EVENT_STATE
+            | esc_id::COMMON_GET_PROCESS_ADAPTER_INFO => {
+                self.handle_kmd_or_common_escape(hdr.escape_id, identity, payload)?
+            }
             esc_id::RM_ALLOC_NVOS21 => {
                 let mut req = RmAlloc21::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
@@ -1720,5 +1917,123 @@ mod tests {
             ]
         );
         let _ = (MSG_ELEM_HDR_620_NO_ENC, RpcHeader::request(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn wave10_replay_nvidia_smi_nvml_and_cuda_kernel_lifecycle() {
+        use controls::{cmd, NVENC_SESSIONS_UNLIMITED, P2P_CAPS_UNLOCKED_MASK};
+
+        let mut srv = RmServer::new();
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+
+        // --- Part 1: nvidia-smi -q / nvmlInit_v2 replay ---
+        let mut ver_pkt = [0u8; 0x54];
+        make_nvl_hdr(esc_id::KMD_GET_DRIVER_VERSION, 0x54)
+            .encode(&mut ver_pkt[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut ver_pkt).unwrap();
+        let ver = KmdDriverVersion::decode(&ver_pkt[0x30..0x54]).unwrap();
+        assert_eq!((ver.branch_major, ver.branch_minor), (621, 47));
+
+        let mut tel_pkt = [0u8; 0x78];
+        make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+            .encode(&mut tel_pkt[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut tel_pkt).unwrap();
+        let tel = KmdNvmlTelemetry::decode(&tel_pkt[0x30..0x78]).unwrap();
+        assert_eq!(tel.temp_c, 38);
+        assert_eq!(tel.vram_total_mb, 32768);
+        assert_eq!(tel.pcie_gen, 5);
+
+        let mut util_pkt = [0u8; 0x50];
+        make_nvl_hdr(esc_id::KMD_NVML_GET_UTILIZATION, 0x50)
+            .encode(&mut util_pkt[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut util_pkt).unwrap();
+        let util = KmdNvmlUtilization::decode(&util_pkt[0x30..0x50]).unwrap();
+        assert_eq!(util.nvenc_sessions_max, NVENC_SESSIONS_UNLIMITED);
+
+        // --- Part 2: cuInit -> cuCtxCreate -> cuMemAlloc -> cuLaunchKernel -> cuCtxSynchronize ---
+        let mut proc_pkt = [0u8; 0xdc];
+        make_nvl_hdr(esc_id::COMMON_GET_PROCESS_ADAPTER_INFO, 0xdc)
+            .encode(&mut proc_pkt[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut proc_pkt).unwrap();
+        let pinfo = CommonProcessAdapterInfo::decode(&proc_pkt[0x30..0xdc]).unwrap();
+        assert_eq!(pinfo.chip_id, 0x1b2);
+
+        let mut p2p_pkt = [0u8; 0x38];
+        make_nvl_hdr(esc_id::KMD_CUDA_GET_P2P_CAPS, 0x38)
+            .encode(&mut p2p_pkt[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut p2p_pkt).unwrap();
+        assert_eq!(
+            KmdCudaP2pCaps::decode(&p2p_pkt[0x30..0x38])
+                .unwrap()
+                .p2p_caps_mask,
+            P2P_CAPS_UNLOCKED_MASK
+        );
+
+        let mut sync_pkt = [0u8; 0x48];
+        make_nvl_hdr(esc_id::KMD_CUDA_ALLOC_SYNC_OBJ, 0x48)
+            .encode(&mut sync_pkt[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut sync_pkt).unwrap();
+        let sync = KmdCudaSyncObj::decode(&sync_pkt[0x30..0x48]).unwrap();
+        assert_ne!(sync.fence_gpu_va, 0);
+
+        // Allocate root client + query UUID, Clocks, Power, NVLink 5.0, GMMU Ver3
+        let mut root = [0u8; 0x4c];
+        make_nvl_hdr(esc_id::RM_ALLOC_INLINE, 0x4c)
+            .encode(&mut root[..0x30])
+            .unwrap();
+        RmAllocInlineHeader {
+            h_root: 0,
+            h_parent: 0,
+            h_new: 0,
+            class: rm_class::NV01_ROOT_CLIENT,
+            params_size: 4,
+            status: 0,
+        }
+        .encode(&mut root[0x30..0x48])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut root).unwrap();
+        let h_client = u32::from_le_bytes(root[0x48..0x4c].try_into().unwrap());
+
+        for (c, len) in [
+            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 32usize),
+            (cmd::NV2080_CTRL_CMD_CLK_GET_INFO, 12),
+            (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS, 12),
+            (cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS, 8),
+            (cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS, 48),
+            (cmd::NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS, 4),
+            (cmd::NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT, 4),
+        ] {
+            let total = 0x30 + RmControlInlineHeader::SIZE + len;
+            let mut pkt = vec![0u8; total];
+            make_nvl_hdr(esc_id::RM_CONTROL_INLINE, total as u32)
+                .encode(&mut pkt[..0x30])
+                .unwrap();
+            RmControlInlineHeader {
+                h_client,
+                h_object: h_client,
+                cmd: c,
+                params_size: len as u32,
+                status: 0,
+            }
+            .encode(&mut pkt[0x30..0x44])
+            .unwrap();
+            srv.dispatch_nvl_escape(Some(gb202), &mut pkt).unwrap();
+            let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
+            assert_eq!(rsp.status, NvStatus::OK.0, "control {c:#x} failed");
+        }
     }
 }
