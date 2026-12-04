@@ -1,0 +1,4 @@
+LIBRARY HAL.dll
+EXPORTS
+    KeQueryPerformanceCounter
+    KeStallExecutionProcessor

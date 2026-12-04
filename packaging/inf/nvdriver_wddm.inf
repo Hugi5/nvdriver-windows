@@ -1,0 +1,60 @@
+; Clean-room Windows WDDM INF for nvdriver-windows (Bootstrap Phase 1)
+; Mirrors standard WDDM 3.2 service/MSI structure without copying proprietary NVIDIA INF content.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/03/2026,0.1.0.0
+CatalogFile = nvdriver_wddm.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+nvdriver_wddm.sys = 1
+
+[Manufacturer]
+%ProviderName% = NvDriverModels,NTamd64.10.0
+
+[NvDriverModels.NTamd64.10.0]
+; Primary bootstrap test target: NVIDIA GeForce RTX 5090 (Blackwell GB202)
+%NV_RTX5090_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2B85
+
+[NvDriver_WDDM_Install]
+FeatureScore = CF
+CopyFiles    = NvDriver_KMD_CopyFiles
+
+[NvDriver_KMD_CopyFiles]
+nvdriver_wddm.sys
+
+[NvDriver_WDDM_Install.HW]
+AddReg = NvDriver_MSI_AddReg
+
+[NvDriver_MSI_AddReg]
+HKR, "Interrupt Management",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 1
+
+[NvDriver_WDDM_Install.Services]
+AddService = nvdriver_wddm, 0x00000002, NvDriver_Service_Install
+
+[NvDriver_Service_Install]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
+LoadOrderGroup = Video
+ServiceBinary  = %13%\nvdriver_wddm.sys
+
+[Strings]
+ProviderName     = "nvdriver-windows (Open Source)"
+DiskName         = "nvdriver-windows Installation Media"
+ServiceDesc      = "nvdriver-windows Pure-Rust WDDM Miniport Driver"
+NV_RTX5090_DESC  = "NVIDIA GeForce RTX 5090 (nvdriver-windows)"

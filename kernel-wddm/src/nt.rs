@@ -1,0 +1,239 @@
+//! Clean-room NT kernel FFI declarations (`ntoskrnl.exe` and `HAL.dll`).
+//! All symbols here match verified PE imports observed in stock `nvlddmkm.sys`.
+
+use core::ffi::c_void;
+
+pub type NtStatusRaw = i32;
+pub type Handle = *mut c_void;
+pub type Pvoid = *mut c_void;
+
+pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_NOCACHE: u32 = 0x200;
+
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
+pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+pub const FILE_OPEN: u32 = 0x0000_0001;
+pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
+
+pub const DPFLTR_IHVVIDEO_ID: u32 = 82;
+pub const DPFLTR_INFO_LEVEL: u32 = 3;
+
+/// `nvdriver-windows` pool allocation tag (`'NVWN'`).
+pub const NVWIN_POOL_TAG: u32 = u32::from_le_bytes(*b"NVWN");
+
+/// `nvdriver-windows` bugcheck code for unrecoverable Rust panic in kernel mode.
+pub const NVWIN_PANIC_BUGCHECK: u32 = 0xDEAD_4E56;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UnicodeString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *mut u16,
+}
+
+impl UnicodeString {
+    pub const fn empty() -> Self {
+        Self {
+            length: 0,
+            maximum_length: 0,
+            buffer: core::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub root_directory: Handle,
+    pub object_name: *mut UnicodeString,
+    pub attributes: u32,
+    pub security_descriptor: Pvoid,
+    pub security_quality_of_service: Pvoid,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IoStatusBlock {
+    pub status: NtStatusRaw,
+    pub information: usize,
+}
+
+#[repr(C)]
+pub struct FileStandardInformation {
+    pub allocation_size: i64,
+    pub end_of_file: i64,
+    pub number_of_links: u32,
+    pub delete_pending: u8,
+    pub directory: u8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+pub struct KEvent {
+    pub opaque: [u64; 3],
+}
+
+impl KEvent {
+    pub const fn zeroed() -> Self {
+        Self { opaque: [0; 3] }
+    }
+}
+
+/// Opaque NT `DRIVER_OBJECT`.
+#[repr(C)]
+pub struct DriverObject {
+    _opaque: [u8; 0],
+}
+
+/// Opaque NT `DEVICE_OBJECT`.
+#[repr(C)]
+pub struct DeviceObject {
+    _opaque: [u8; 0],
+}
+
+/// Opaque NT `FILE_OBJECT`.
+#[repr(C)]
+pub struct FileObject {
+    _opaque: [u8; 0],
+}
+
+/// Opaque NT `IRP`.
+#[repr(C)]
+pub struct Irp {
+    _opaque: [u8; 0],
+}
+
+/// Windows PnP `CM_PARTIAL_RESOURCE_DESCRIPTOR` (20 bytes packed in WDK `pshpack4.h`).
+pub const CM_RESOURCE_TYPE_MEMORY: u8 = 3;
+pub const CM_RESOURCE_TYPE_MEMORY_LARGE: u8 = 7;
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+pub struct CmPartialResourceDescriptor {
+    pub r#type: u8,
+    pub share_disposition: u8,
+    pub flags: u16,
+    pub start: u64,
+    pub length: u32,
+    pub _reserved: u32,
+}
+
+#[repr(C)]
+pub struct CmPartialResourceList {
+    pub version: u16,
+    pub revision: u16,
+    pub count: u32,
+    pub partial_descriptors: [CmPartialResourceDescriptor; 1],
+}
+
+#[repr(C)]
+pub struct CmFullResourceDescriptor {
+    pub interface_type: u32,
+    pub bus_number: u32,
+    pub partial_resource_list: CmPartialResourceList,
+}
+
+#[repr(C)]
+pub struct CmResourceList {
+    pub count: u32,
+    pub list: [CmFullResourceDescriptor; 1],
+}
+
+#[link(name = "ntoskrnl")]
+unsafe extern "system" {
+    pub fn ExAllocatePool2(flags: u64, number_of_bytes: usize, tag: u32) -> Pvoid;
+    pub fn ExFreePoolWithTag(p: Pvoid, tag: u32);
+
+    pub fn MmMapIoSpaceEx(physical_address: u64, number_of_bytes: usize, protect: u32) -> Pvoid;
+    pub fn MmUnmapIoSpace(base_address: Pvoid, number_of_bytes: usize);
+
+    pub fn IoGetDeviceObjectPointer(
+        object_name: *const UnicodeString,
+        desired_access: u32,
+        file_object: *mut *mut FileObject,
+        device_object: *mut *mut DeviceObject,
+    ) -> NtStatusRaw;
+
+    pub fn IoBuildDeviceIoControlRequest(
+        io_control_code: u32,
+        device_object: *mut DeviceObject,
+        input_buffer: Pvoid,
+        input_buffer_length: u32,
+        output_buffer: Pvoid,
+        output_buffer_length: u32,
+        internal_device_io_control: u8,
+        event: *mut KEvent,
+        io_status_block: *mut IoStatusBlock,
+    ) -> *mut Irp;
+
+    pub fn IofCallDriver(device_object: *mut DeviceObject, irp: *mut Irp) -> NtStatusRaw;
+    pub fn ObfDereferenceObject(object: Pvoid);
+
+    pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
+    pub fn KeWaitForSingleObject(
+        object: Pvoid,
+        wait_reason: u32,
+        wait_mode: i8,
+        alertable: u8,
+        timeout: *const i64,
+    ) -> NtStatusRaw;
+
+    pub fn KeBugCheckEx(
+        bug_check_code: u32,
+        param1: usize,
+        param2: usize,
+        param3: usize,
+        param4: usize,
+    ) -> !;
+
+    pub fn RtlInitUnicodeString(dest: *mut UnicodeString, source: *const u16);
+
+    pub fn ZwCreateFile(
+        file_handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: Pvoid,
+        ea_length: u32,
+    ) -> NtStatusRaw;
+
+    pub fn ZwQueryInformationFile(
+        file_handle: Handle,
+        io_status_block: *mut IoStatusBlock,
+        file_information: Pvoid,
+        length: u32,
+        file_information_class: u32,
+    ) -> NtStatusRaw;
+
+    pub fn ZwReadFile(
+        file_handle: Handle,
+        event: Handle,
+        apc_routine: Pvoid,
+        apc_context: Pvoid,
+        io_status_block: *mut IoStatusBlock,
+        buffer: Pvoid,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> NtStatusRaw;
+
+    pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+}
+
+#[link(name = "hal")]
+unsafe extern "system" {
+    pub fn KeStallExecutionProcessor(microseconds: u32);
+    pub fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64;
+}

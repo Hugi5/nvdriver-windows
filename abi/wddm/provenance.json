@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "description": "REA-observed Windows WDDM KMD/UMD interface boundary for 621.47 (nvlddmkm.sys <-> nvcuda64.dll).",
+  "kmd": {
+    "image": "nvlddmkm.sys",
+    "version": "621.47",
+    "sha256": "65d6a3f5d8af3955a3e7026fe650343c9c3101b94c14224164a9d27af6e03774",
+    "architecture": "amd64",
+    "image_base": "0x140000000",
+    "imports": {
+      "ntoskrnl.exe": 325,
+      "HAL.dll": 4,
+      "NETIO.SYS": 4,
+      "ksecdd.sys": 3
+    },
+    "exports": ["nvDumpConfig", "wPreRelocCRCCopy"],
+    "hardening": {
+      "dynamic_base": true,
+      "high_entropy_va": true,
+      "nx_compat": true,
+      "force_integrity": true,
+      "guard_cf": true,
+      "guard_cf_function_count": 28062
+    },
+    "dxgkrnl_binding": "Statically linked displib / dynamic \\Device\\DxgKrnl initialization (zero static dxgkrnl.sys PE imports)"
+  },
+  "umd_cuda": {
+    "image": "nvcuda64.dll",
+    "version": "621.47",
+    "static_gdi_user_nt_imports": {
+      "GDI32.dll": ["CreateDCA", "DeleteDC"],
+      "USER32.dll": ["EnumDisplayDevicesA"],
+      "ntdll.dll": ["RtlConvertSidToUnicodeString"]
+    },
+    "dynamic_d3dkmt_thunks_observed": [
+      "D3DKMTCloseAdapter",
+      "D3DKMTCreateAllocation",
+      "D3DKMTCreateAllocation2",
+      "D3DKMTCreateDevice",
+      "D3DKMTCreatePagingQueue",
+      "D3DKMTDestroyAllocation",
+      "D3DKMTDestroyDevice",
+      "D3DKMTEnumAdapters2",
+      "D3DKMTEnumAdapters3",
+      "D3DKMTEscape",
+      "D3DKMTGetSharedPrimaryHandle",
+      "D3DKMTLock",
+      "D3DKMTLock2",
+      "D3DKMTMakeResident",
+      "D3DKMTOpenAdapterFromDeviceName",
+      "D3DKMTOpenAdapterFromHdc",
+      "D3DKMTOpenResource",
+      "D3DKMTQueryAdapterInfo",
+      "D3DKMTQueryAllocationResidency",
+      "D3DKMTQueryResourceInfo",
+      "D3DKMTRender",
+      "D3DKMTSetAllocationPriority",
+      "D3DKMTUnlock",
+      "D3DKMTUnlock2",
+      "D3DKMTWaitForSynchronizationObjectFromCpu"
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+# Build artifacts
+/target/
+/kernel-wddm/target/
+*.sys
+*.pdb
+*.lib
+*.exp
+*.obj
+*.cat
+*.cer
+*.pfx
+*.pvk
+*.spc
+
+# Never commit proprietary driver installers, extracted reference binaries, or firmware blobs
+*.exe
+*.dll
+*.bin
+*.fw
+/nvdriver-ref/
+/ref/
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

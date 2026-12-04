@@ -1,0 +1,19 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrintEx
+    ExAllocatePool2
+    ExFreePoolWithTag
+    IoBuildDeviceIoControlRequest
+    IoGetDeviceObjectPointer
+    IofCallDriver
+    KeBugCheckEx
+    KeInitializeEvent
+    KeWaitForSingleObject
+    MmMapIoSpaceEx
+    MmUnmapIoSpace
+    ObfDereferenceObject
+    RtlInitUnicodeString
+    ZwClose
+    ZwCreateFile
+    ZwQueryInformationFile
+    ZwReadFile

@@ -1,0 +1,87 @@
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_wdk_km_x64_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("WDK_KM_LIB_DIR") {
+        let p = PathBuf::from(explicit);
+        if p.join("ntoskrnl.lib").is_file() {
+            return Some(p);
+        }
+    }
+    let kits_lib = Path::new(r"C:\Program Files (x86)\Windows Kits\10\Lib");
+    let entries = std::fs::read_dir(kits_lib).ok()?;
+    let mut versions: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.join("km").join("x64").join("ntoskrnl.lib").is_file())
+        .collect();
+    versions.sort();
+    versions.pop().map(|v| v.join("km").join("x64"))
+}
+
+fn generate_import_lib(def_path: &Path, out_lib: &Path) {
+    let dlltool_status = Command::new("llvm-dlltool")
+        .args(["-m", "i386:x86-64", "-d"])
+        .arg(def_path)
+        .arg("-l")
+        .arg(out_lib)
+        .status();
+
+    if matches!(dlltool_status, Ok(s) if s.success()) {
+        return;
+    }
+
+    let lib_status = Command::new("lib.exe")
+        .arg("/NOLOGO")
+        .arg("/MACHINE:X64")
+        .arg(format!("/DEF:{}", def_path.display()))
+        .arg(format!("/OUT:{}", out_lib.display()))
+        .status()
+        .expect(
+            "neither llvm-dlltool nor MSVC lib.exe succeeded for kernel import library generation",
+        );
+
+    assert!(
+        lib_status.success(),
+        "lib.exe failed to generate {}",
+        out_lib.display()
+    );
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    println!("cargo:rerun-if-changed=defs/ntoskrnl.def");
+    println!("cargo:rerun-if-changed=defs/hal.def");
+    println!("cargo:rerun-if-env-changed=WDK_KM_LIB_DIR");
+
+    if let Some(wdk_dir) = find_wdk_km_x64_dir() {
+        println!("cargo:rustc-link-search=native={}", wdk_dir.display());
+    } else {
+        let defs_dir = manifest_dir.join("defs");
+        generate_import_lib(
+            &defs_dir.join("ntoskrnl.def"),
+            &out_dir.join("ntoskrnl.lib"),
+        );
+        generate_import_lib(&defs_dir.join("hal.def"), &out_dir.join("hal.lib"));
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+    }
+
+    // Native Windows x64 kernel-mode driver PE32+ link flags (matching nvlddmkm.sys hardening).
+    for arg in [
+        "/NODEFAULTLIB",
+        "/SUBSYSTEM:NATIVE",
+        "/DRIVER",
+        "/ENTRY:DriverEntry",
+        "/INTEGRITYCHECK",
+        "/DYNAMICBASE",
+        "/HIGHENTROPYVA",
+        "/NXCOMPAT",
+        "/OPT:REF",
+        "/OPT:ICF",
+        "/MERGE:.edata=.rdata",
+    ] {
+        println!("cargo:rustc-cdylib-link-arg={arg}");
+    }
+}

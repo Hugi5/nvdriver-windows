@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "description": "Clean-room provenance metadata for Windows reference driver packages analyzed via REA (binaries stored outside git).",
+  "reference_drivers": [
+    {
+      "version": "621.47",
+      "branch": "R620",
+      "line": "GeForce Game Ready (WDDM)",
+      "target_architectures": ["Turing", "Ampere", "Ada", "Blackwell"],
+      "primary_test_gpu": {
+        "name": "NVIDIA GeForce RTX 5090",
+        "silicon": "GB202",
+        "arch_family": "Blackwell2",
+        "boot42_arch": "0x1b",
+        "pci_vendor": "0x10de",
+        "pci_device": "0x2b85",
+        "inf_driver_ver": "11/28/2026, 32.0.16.2147",
+        "inf_feature_score": "0xCF"
+      },
+      "artifacts": {
+        "nvlddmkm.sys": {
+          "bytes": 102285544,
+          "sha256": "65d6a3f5d8af3955a3e7026fe650343c9c3101b94c14224164a9d27af6e03774"
+        },
+        "nvcuda64.dll": {
+          "bytes": 11352808
+        },
+        "nvml.dll": {
+          "bytes": 3987688
+        },
+        "gsp_ga10x.bin": {
+          "bytes": 18294936
+        },
+        "gsp_tu10x.bin": {
+          "bytes": 16708496
+        }
+      }
+    },
+    {
+      "version": "621.14",
+      "branch": "R620",
+      "line": "Data Center / Tesla (TCC+WDDM)",
+      "target_architectures": ["Turing", "Ampere", "Ada", "Hopper", "Blackwell", "Rubin"],
+      "artifacts": {
+        "nvlddmkm.sys": { "bytes": 102238952 },
+        "nvcuda64.dll": { "bytes": 11348712 },
+        "nvml.dll": { "bytes": 4094696 },
+        "gsp_ga10x.bin": { "bytes": 18262168 },
+        "gsp_tu10x.bin": { "bytes": 16688016 }
+      }
+    },
+    {
+      "version": "582.78",
+      "branch": "R580",
+      "line": "GeForce Legacy Security Update (WDDM)",
+      "target_architectures": ["Maxwell", "Pascal", "Volta", "Turing", "Ampere", "Ada", "Blackwell"],
+      "artifacts": {
+        "nvlddmkm.sys": { "bytes": 110691560 },
+        "nvcuda64.dll": { "bytes": 34562280 },
+        "nvml.dll": { "bytes": 3311336 },
+        "gsp_ga10x.bin": { "bytes": 75024368 },
+        "gsp_tu10x.bin": { "bytes": 30479448 }
+      }
+    },
+    {
+      "version": "582.99",
+      "branch": "R580",
+      "line": "Data Center / Tesla (TCC+WDDM)",
+      "target_architectures": ["Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"],
+      "artifacts": {
+        "nvlddmkm.sys": { "bytes": 110684904 },
+        "nvcuda64.dll": { "bytes": 34561768 },
+        "nvml.dll": { "bytes": 3313896 },
+        "gsp_ga10x.bin": { "bytes": 74995696 },
+        "gsp_tu10x.bin": { "bytes": 30499928 }
+      }
+    }
+  ]
+}
