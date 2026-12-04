@@ -3,15 +3,26 @@
 
 pub mod chip_arch;
 pub mod fsp;
+pub mod ga10x_gsp;
 pub mod gsp_boot;
 pub mod gsp_image;
+pub mod gsp_live;
+pub mod gsp_pointer_controls;
 pub mod gsp_rpc;
+pub mod gsp_sequencer;
+pub mod gsp_split_turing;
 pub mod gsp_transport;
 
+use crate::hardware;
 use chip_arch::{ArchFamily, BootId, NV_PMC_BOOT_0, NV_PMC_BOOT_42};
 use gsp_boot::{driver_store_gsp_filename, GspAbiVersion, DEFAULT_GSP_ABI};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
+
+/// BAR0 mirror of PCI Configuration Space offset `0x00` (Vendor ID [15:0], Device ID [31:16]).
+pub const NV_PCFG_VENDOR_DEVICE: u32 = 0x0008_8000;
+/// NVIDIA PCI Vendor ID (`0x10DE`).
+pub const PCI_VENDOR_ID_NVIDIA: u16 = 0x10de;
 
 /// Safe MMIO access trait implemented by `kernel-wddm` (over `MmMapIoSpaceEx`)
 /// and by offline host unit tests.
@@ -44,6 +55,8 @@ pub struct GpuAdapter {
     pub lifecycle: AdapterLifecycle,
     pub bar0: PciResourceBar,
     pub bar1: PciResourceBar,
+    pub bar2: PciResourceBar,
+    pub pci_device_id: u16,
     pub identity: Option<ProbedIdentity>,
 }
 
@@ -63,16 +76,24 @@ impl GpuAdapter {
                 physical_address: 0,
                 size: 0,
             },
+            bar2: PciResourceBar {
+                bar_index: 2,
+                flags: 0,
+                physical_address: 0,
+                size: 0,
+            },
+            pci_device_id: 0,
             identity: None,
         }
     }
 
-    /// Probes `PMC_BOOT_0` and `PMC_BOOT_42` over BAR0 and transitions `Added|Stopped -> Started`.
-    /// Rejects bus-drop `0xFFFF_FFFF` reads and unknown architecture tuples.
-    pub fn start_with_mmio(
+    /// Probes `PMC_BOOT_0`, `PMC_BOOT_42`, and `NV_PCFG` over BAR0, verifying multi-gen PCI
+    /// admission when a live NVIDIA PCI Device ID is present, and transitions `Added|Stopped -> Started`.
+    pub fn start_with_bars_mmio(
         &mut self,
         bar0: PciResourceBar,
         bar1: PciResourceBar,
+        bar2: PciResourceBar,
         mmio: &impl MmioAccess,
     ) -> Result<ProbedIdentity, NvStatus> {
         if !matches!(
@@ -91,6 +112,18 @@ impl GpuAdapter {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         }
 
+        // Verify PCI admission when BAR0 mirrors live NVIDIA PCI config space (`0x88000`).
+        let pcfg_id = mmio.read32(NV_PCFG_VENDOR_DEVICE);
+        let mut pci_dev_id = 0u16;
+        if pcfg_id != 0 && pcfg_id != u32::MAX {
+            let vendor = (pcfg_id & 0xffff) as u16;
+            let device = (pcfg_id >> 16) as u16;
+            if vendor == PCI_VENDOR_ID_NVIDIA && device != 0 {
+                hardware::admit_pci_device(vendor, device).ok_or(NvStatus::NOT_SUPPORTED)?;
+                pci_dev_id = device;
+            }
+        }
+
         let boot_id = BootId::decode(boot0, boot42);
         let arch_family = boot_id.arch_family().ok_or(NvStatus::NOT_SUPPORTED)?;
         let identity = ProbedIdentity {
@@ -104,9 +137,21 @@ impl GpuAdapter {
 
         self.bar0 = bar0;
         self.bar1 = bar1;
+        self.bar2 = bar2;
+        self.pci_device_id = pci_dev_id;
         self.identity = Some(identity);
         self.lifecycle = AdapterLifecycle::Started;
         Ok(identity)
+    }
+
+    /// Convenience wrapper over [`Self::start_with_bars_mmio`] for BAR0 + BAR1 callers.
+    pub fn start_with_mmio(
+        &mut self,
+        bar0: PciResourceBar,
+        bar1: PciResourceBar,
+        mmio: &impl MmioAccess,
+    ) -> Result<ProbedIdentity, NvStatus> {
+        self.start_with_bars_mmio(bar0, bar1, PciResourceBar::default(), mmio)
     }
 
     pub fn stop(&mut self) {

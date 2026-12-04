@@ -298,6 +298,44 @@ pub trait GspBootHost: MmioAccess {
     /// Called after each TX write to `NV_PGSP_QUEUE_HEAD_0` or FSP doorbell, allowing a live
     /// hardware host to wait/delay or a fake-GSP test harness to step its state machine.
     fn step_device(&mut self, cmdq_ring: &[u8], msgq_ring: &mut [u8]);
+
+    /// Optional callback invoked whenever GSP-RM emits `GSP_RUN_CPU_SEQUENCER` (`0x1002`)
+    /// during boot. Returns the number of sequencer commands executed.
+    fn on_cpu_sequencer(&mut self, payload: &[u8]) -> Result<u32, NvStatus>
+    where
+        Self: Sized,
+    {
+        struct DefaultSeqHost<'a, H: MmioAccess> {
+            inner: &'a mut H,
+            saved: [u32; crate::gpu::gsp_sequencer::REG_SAVE_AREA_LEN],
+        }
+        impl<H: MmioAccess> MmioAccess for DefaultSeqHost<'_, H> {
+            fn read32(&self, offset: u32) -> u32 {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.inner.write32(offset, value);
+            }
+        }
+        impl<H: MmioAccess> crate::gpu::gsp_sequencer::SequencerHost for DefaultSeqHost<'_, H> {
+            fn delay_us(&mut self, _us: u32) {}
+            fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+                if (index as usize) >= self.saved.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.saved[index as usize] = value;
+                Ok(())
+            }
+            fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let mut seq_host = DefaultSeqHost {
+            inner: self,
+            saved: [0; crate::gpu::gsp_sequencer::REG_SAVE_AREA_LEN],
+        };
+        crate::gpu::gsp_sequencer::execute_rpc_sequencer(&mut seq_host, payload)
+    }
 }
 
 /// Configuration for the `GB202` (RTX 5090) FSP Chain-of-Trust -> WPR2 -> R620 GSP-RM boot pipeline.
@@ -385,11 +423,16 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
     let mut fmc_args_buf = [0u8; FMC_ARGS_BYTES];
     fsp::write_fmc_args(&mut fmc_args_buf, cfg.wpr_meta_dma, cfg.libos_args_dma)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let mut cot_pkt = [0u8; COT_PACKET_BYTES];
     let frts_off = fsp::frts_offset_from_fb_end(GB20X_PMU_RESERVED);
-    fsp::write_cot_packet(&mut cot_pkt, fmc, cfg.fmc_dma, cfg.fmc_args_dma, frts_off)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    fsp::send(host, &cot_pkt)?;
+    fsp::write_cot_packet(
+        &mut scratch[..COT_PACKET_BYTES],
+        fmc,
+        cfg.fmc_dma,
+        cfg.fmc_args_dma,
+        frts_off,
+    )
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    fsp::send(host, &scratch[..COT_PACKET_BYTES])?;
     host.step_device(cmdq_ring, msgq_ring);
 
     // 3. Poll FSP response and confirm GSP RISC-V core release.
@@ -407,48 +450,56 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
     }
 
     // 4. Reset GSP queue pointers and send GSP_SET_SYSTEM_INFO + SET_REGISTRY (with unlocks).
+    // Reuse `scratch` split (1024B payload staging + 3072B MCTP packet staging) to stay stack-light.
     let mut indices = RingIndices::new(cfg.ring_pages);
     host.write32(NV_PGSP_QUEUE_HEAD_0, 0);
     host.write32(NV_PGSP_MSGQ_TAIL_0, 0);
 
-    let mut sys_info_wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
-    cfg.sys_info
-        .encode(&mut sys_info_wire)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    send_rpc_620(
-        host,
-        &mut indices,
-        PRIMARY_QUEUE_ID,
-        cmdq_ring,
-        scratch,
-        func::GSP_SET_SYSTEM_INFO,
-        &sys_info_wire,
-        0,
-    )?;
+    {
+        let (wire_slot, pkt_slot) = scratch.split_at_mut(1024);
+        cfg.sys_info
+            .encode(&mut wire_slot[..GSP_SET_SYSTEM_INFO_BYTES])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        send_rpc_620(
+            host,
+            &mut indices,
+            PRIMARY_QUEUE_ID,
+            cmdq_ring,
+            pkt_slot,
+            func::GSP_SET_SYSTEM_INFO,
+            &wire_slot[..GSP_SET_SYSTEM_INFO_BYTES],
+            0,
+        )?;
+    }
     host.step_device(cmdq_ring, msgq_ring);
 
-    let mut reg_wire = [0u8; 512];
-    let reg_len = pack_unlock_registry(cfg.unlock_cfg, &mut reg_wire)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    send_rpc_620(
-        host,
-        &mut indices,
-        PRIMARY_QUEUE_ID,
-        cmdq_ring,
-        scratch,
-        func::SET_REGISTRY,
-        &reg_wire[..reg_len],
-        0,
-    )?;
+    {
+        let (wire_slot, pkt_slot) = scratch.split_at_mut(1024);
+        let reg_len = pack_unlock_registry(cfg.unlock_cfg, &mut wire_slot[..512])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        send_rpc_620(
+            host,
+            &mut indices,
+            PRIMARY_QUEUE_ID,
+            cmdq_ring,
+            pkt_slot,
+            func::SET_REGISTRY,
+            &wire_slot[..reg_len],
+            0,
+        )?;
+    }
     host.step_device(cmdq_ring, msgq_ring);
 
-    // 5. Wait for GSP_INIT_DONE (`0x1001`) event.
+    // 5. Wait for GSP_INIT_DONE (`0x1001`) event, executing any `GSP_RUN_CPU_SEQUENCER` (`0x1002`).
+    let seq_pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
     let mut init_done = false;
     for _ in 0..cfg.max_poll_iters.max(1) {
-        if let Some((_, rpc, _)) =
+        if let Some((_, rpc, plen)) =
             recv_rpc_620(host, &mut indices, PRIMARY_QUEUE_ID, msgq_ring, scratch)?
         {
-            if rpc.function == event::GSP_INIT_DONE {
+            if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
+                let _ = host.on_cpu_sequencer(&scratch[seq_pstart..seq_pstart + plen])?;
+            } else if rpc.function == event::GSP_INIT_DONE {
                 if rpc.rpc_result != 0 {
                     return Err(NvStatus(rpc.rpc_result));
                 }

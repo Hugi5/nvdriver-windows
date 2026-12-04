@@ -4,12 +4,14 @@
 
 use crate::nt::{
     ExAllocatePool2, ExFreePoolWithTag, FileStandardInformation, Handle, IoStatusBlock,
-    ObjectAttributes, Pvoid, UnicodeString, ZwClose, ZwCreateFile, ZwQueryInformationFile,
-    ZwReadFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SHARE_READ,
-    FILE_STANDARD_INFORMATION_CLASS, FILE_SYNCHRONOUS_IO_NONALERT, GENERIC_READ, NVWIN_POOL_TAG,
-    OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, POOL_FLAG_NON_PAGED,
+    ObjectAttributes, Pvoid, RtlInitUnicodeString, UnicodeString, ZwClose, ZwCreateFile,
+    ZwQueryInformationFile, ZwReadFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_SHARE_READ, FILE_STANDARD_INFORMATION_CLASS, FILE_SYNCHRONOUS_IO_NONALERT, GENERIC_READ,
+    NVWIN_POOL_TAG, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, POOL_FLAG_NON_PAGED,
 };
 use nv_win_abi::NtStatus;
+use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::gsp_boot::driver_store_gsp_filename;
 
 /// Maximum single firmware blob read size (128 MiB guard).
 const MAX_FIRMWARE_BYTES: usize = 128 * 1024 * 1024;
@@ -129,4 +131,112 @@ pub unsafe fn load_firmware_file(nt_path: &mut UnicodeString) -> Result<Firmware
         ptr: buf.cast::<u8>(),
         len: iosb.information.min(total_len),
     })
+}
+
+/// Loads the DriverStore GSP firmware image (`gsp_ga10x.bin` or `gsp_tu10x.bin`) for `family`
+/// from `\SystemRoot\System32\drivers\<filename>`. Returns `Err(STATUS_NOT_SUPPORTED)` for
+/// Pre-GSP GPUs (`Maxwell..Volta`).
+#[inline(never)]
+pub unsafe fn load_driver_store_gsp(family: ArchFamily) -> Result<FirmwareBuffer, NtStatus> {
+    const GA10X_PATH: [u16; 44] = [
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'R' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'\\' as u16,
+        b'd' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'\\' as u16,
+        b'g' as u16,
+        b's' as u16,
+        b'p' as u16,
+        b'_' as u16,
+        b'g' as u16,
+        b'a' as u16,
+        b'1' as u16,
+        b'0' as u16,
+        b'x' as u16,
+        b'.' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        0,
+        0,
+    ];
+    const TU10X_PATH: [u16; 44] = [
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'R' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'\\' as u16,
+        b'd' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'\\' as u16,
+        b'g' as u16,
+        b's' as u16,
+        b'p' as u16,
+        b'_' as u16,
+        b't' as u16,
+        b'u' as u16,
+        b'1' as u16,
+        b'0' as u16,
+        b'x' as u16,
+        b'.' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        0,
+        0,
+    ];
+
+    let ptr = match driver_store_gsp_filename(family) {
+        Some("gsp_ga10x.bin") => GA10X_PATH.as_ptr(),
+        Some("gsp_tu10x.bin") => TU10X_PATH.as_ptr(),
+        _ => return Err(NtStatus::NOT_SUPPORTED),
+    };
+    let mut name = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut name, ptr) };
+    unsafe { load_firmware_file(&mut name) }
 }

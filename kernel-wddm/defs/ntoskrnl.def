@@ -11,8 +11,14 @@ EXPORTS
     IoGetDeviceObjectPointer
     IofCallDriver
     IofCompleteRequest
+    KeAcquireSpinLockAtDpcLevel
+    KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
+    KeGetCurrentIrql
     KeInitializeEvent
+    KeInitializeSpinLock
+    KeReleaseSpinLock
+    KeReleaseSpinLockFromDpcLevel
     KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
     MmFreeContiguousMemory

@@ -4,6 +4,11 @@
 
 pub mod controls;
 
+use crate::gpu::gsp_pointer_controls;
+use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_HEADER_BYTES};
+use crate::gpu::gsp_transport::{
+    recv_rpc_reassembled_620, send_rpc_fragmented_620, GspBootHost, RingIndices, PRIMARY_QUEUE_ID,
+};
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{
     esc_id, EscapeCategory, EscapeHeader, KmdAdapterInfo, NativeEscapeOp, NvAdminIoctlHeader,
@@ -727,9 +732,151 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
 }
 
 /// Stateless/top-level escape entry point for `DxgkDdiEscape` (dispatches both `NVDA` and `NVWN`).
-pub fn dispatch_escape(
+/// Live GSP-RM RPC transport hook used by `RmServer` when GSP-RM is online.
+pub trait GspRpcForwarder {
+    /// Sends an RPC `function` with in/out `payload` over the GSP-RM ring and returns
+    /// the RPC's `NvStatus` result, updating `payload` in-place with the reply bytes.
+    fn forward_rpc(&mut self, function: u32, payload: &mut [u8]) -> Result<NvStatus, NvStatus>;
+}
+
+/// Concrete `#![forbid(unsafe_code)]` GSP-RM ring forwarder built over `send_rpc_fragmented_620`
+/// and `recv_rpc_reassembled_620` (`CONTINUATION_RECORD` `0x47` capable).
+pub struct GspRingForwarder<'a, H: GspBootHost> {
+    pub host: &'a mut H,
+    pub indices: &'a mut RingIndices,
+    pub cmdq_ring: &'a mut [u8],
+    pub msgq_ring: &'a mut [u8],
+    pub scratch: &'a mut [u8],
+    pub max_rpc_bytes: usize,
+    pub max_poll_iters: u32,
+}
+
+impl<H: GspBootHost> GspRpcForwarder for GspRingForwarder<'_, H> {
+    #[inline(never)]
+    fn forward_rpc(&mut self, function: u32, payload: &mut [u8]) -> Result<NvStatus, NvStatus> {
+        let max_chunk = self
+            .max_rpc_bytes
+            .max(RPC_HEADER_BYTES + 64)
+            .min(MSG_PAGE_BYTES.saturating_sub(0x38));
+        let (start_seq, _pkts) = send_rpc_fragmented_620(
+            self.host,
+            self.indices,
+            PRIMARY_QUEUE_ID,
+            self.cmdq_ring,
+            self.scratch,
+            function,
+            payload,
+            0,
+            max_chunk,
+        )?;
+        self.host.step_device(self.cmdq_ring, self.msgq_ring);
+        for _ in 0..self.max_poll_iters.max(1) {
+            match recv_rpc_reassembled_620(
+                self.host,
+                self.indices,
+                PRIMARY_QUEUE_ID,
+                self.msgq_ring,
+                self.scratch,
+                function,
+                start_seq,
+                payload,
+            ) {
+                Ok((st, _n)) => return Ok(st),
+                Err(NvStatus::TIMEOUT) => {
+                    self.host.step_device(self.cmdq_ring, self.msgq_ring);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(NvStatus::TIMEOUT)
+    }
+}
+
+/// Dispatches an REA-verified 48-byte `NvlEscapeHeader` packet in-place, optionally forwarding
+/// flat `RM_ALLOC`/`RM_CONTROL`/`RM_FREE`/`MAP_MEMORY_DMA`/`UNMAP_MEMORY_DMA` over live GSP-RM.
+#[inline(never)]
+pub fn dispatch_nvl_escape_with_gsp(
     server: &mut RmServer,
     identity: Option<ProbedIdentity>,
+    mut gsp: Option<&mut dyn GspRpcForwarder>,
+    buf: &mut [u8],
+) -> Result<usize, NvStatus> {
+    if buf.len() < NVL_ESC_HEADER_BYTES {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let hdr = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    if !hdr.is_valid_signature() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let total_size = hdr.size as usize;
+    if total_size < NVL_ESC_HEADER_BYTES || total_size > buf.len() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+
+    let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
+
+    // First execute local state/unlock handling so client/object tables remain authoritative.
+    let written = server.dispatch_nvl_escape(identity, buf)?;
+
+    // If a live GSP-RM ring is online, forward supported flat RPCs while keeping pointer controls
+    // (`gsp_pointer_controls::holds_user_pointer`) strictly CPU-RM local.
+    if let Some(ref mut fwd) = gsp {
+        let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
+        match hdr.escape_id {
+            esc_id::RM_ALLOC_INLINE => {
+                if payload.len() >= RmAllocInlineHeader::SIZE {
+                    let st = fwd.forward_rpc(gsp_func::GSP_RM_ALLOC, payload)?;
+                    if let Ok(mut ah) =
+                        RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
+                    {
+                        ah.status = st.0;
+                        let _ = ah.encode(&mut payload[..RmAllocInlineHeader::SIZE]);
+                    }
+                }
+            }
+            esc_id::RM_CONTROL_INLINE => {
+                if payload.len() >= RmControlInlineHeader::SIZE {
+                    if let Ok(mut ch) =
+                        RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
+                    {
+                        // Only forward flat controls when local unlock controls returned NOT_SUPPORTED
+                        // or when the control is flat and not pointer-bearing.
+                        let local_answered = ch.status == NvStatus::OK.0;
+                        if !local_answered && gsp_pointer_controls::forwards_flat(abi, ch.cmd) {
+                            let need = RmControlInlineHeader::SIZE + ch.params_size as usize;
+                            if need <= payload.len() {
+                                let st = fwd.forward_rpc(
+                                    gsp_func::GSP_RM_CONTROL,
+                                    &mut payload[RmControlInlineHeader::SIZE..need],
+                                )?;
+                                ch.status = st.0;
+                                let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                            }
+                        }
+                    }
+                }
+            }
+            esc_id::RM_FREE => {
+                let _ = fwd.forward_rpc(gsp_func::FREE, payload)?;
+            }
+            esc_id::RM_MAP_MEMORY_DMA => {
+                let _ = fwd.forward_rpc(gsp_func::MAP_MEMORY_DMA, payload)?;
+            }
+            esc_id::RM_UNMAP_MEMORY_DMA => {
+                let _ = fwd.forward_rpc(gsp_func::UNMAP_MEMORY_DMA, payload)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(written)
+}
+
+/// Top-level WDDM `DxgkDdiEscape` dispatcher with optional live GSP-RM RPC forwarding.
+pub fn dispatch_escape_with_gsp(
+    server: &mut RmServer,
+    identity: Option<ProbedIdentity>,
+    gsp: Option<&mut dyn GspRpcForwarder>,
     buf: &mut [u8],
 ) -> Result<usize, NvStatus> {
     if buf.len() < 4 {
@@ -737,12 +884,20 @@ pub fn dispatch_escape(
     }
     let sig = u32::from_le_bytes(buf[0..4].try_into().unwrap());
     if sig == NVL_ESC_SIGNATURE {
-        server.dispatch_nvl_escape(identity, buf)
+        dispatch_nvl_escape_with_gsp(server, identity, gsp, buf)
     } else if sig == NVWIN_ESCAPE_MAGIC {
         dispatch_native_escape(identity, buf)
     } else {
         Err(NvStatus::NOT_SUPPORTED)
     }
+}
+
+pub fn dispatch_escape(
+    server: &mut RmServer,
+    identity: Option<ProbedIdentity>,
+    buf: &mut [u8],
+) -> Result<usize, NvStatus> {
+    dispatch_escape_with_gsp(server, identity, None, buf)
 }
 
 /// Dispatches an internal `nvdriver-windows` diagnostic escape buffer in-place.
@@ -1356,5 +1511,214 @@ mod tests {
             &mut therm,
         );
         assert_eq!(u32::from_le_bytes(therm[4..8].try_into().unwrap()), 38);
+    }
+
+    #[test]
+    fn wave8_gsp_ring_forwarding_handles_fragmentation_and_pointer_interception() {
+        use crate::gpu::gsp_rpc::{
+            pack_message_620, unpack_message_620, ContinuationSplitter, RpcHeader,
+            MSG_ELEM_HDR_620_NO_ENC, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+            NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
+        };
+        use crate::gpu::gsp_transport::{read_ring_pages, write_ring_pages};
+        use crate::gpu::MmioAccess;
+
+        struct MockGspRpcHost {
+            cmdq_head: u32,
+            cmdq_tail: u32,
+            msgq_head: u32,
+            msgq_tail: u32,
+            ring_pages: u32,
+            forwarded_funcs: std::vec::Vec<u32>,
+        }
+
+        impl MmioAccess for MockGspRpcHost {
+            fn read32(&self, offset: u32) -> u32 {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => self.cmdq_head,
+                    NV_PGSP_CMDQ_TAIL_0 => self.cmdq_tail,
+                    NV_PGSP_QUEUE_TAIL_0 => self.msgq_head,
+                    NV_PGSP_MSGQ_TAIL_0 => self.msgq_tail,
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => self.cmdq_head = value,
+                    NV_PGSP_MSGQ_TAIL_0 => self.msgq_tail = value,
+                    _ => {}
+                }
+            }
+        }
+
+        impl GspBootHost for MockGspRpcHost {
+            fn step_device(&mut self, cmdq_ring: &[u8], msgq_ring: &mut [u8]) {
+                let mut tmp = vec![0u8; MSG_PAGE_BYTES];
+                let mut reasm_buf = vec![0u8; 4096];
+                let mut total_len = 0usize;
+                let mut orig_func = 0u32;
+                let mut orig_seq = 0u32;
+                let mut saw_any = false;
+
+                while self.cmdq_tail != self.cmdq_head {
+                    read_ring_pages(cmdq_ring, self.ring_pages, self.cmdq_tail, 1, &mut tmp)
+                        .unwrap();
+                    let (_t, rpc, pl) = unpack_message_620(&tmp, false).unwrap();
+                    self.cmdq_tail = (self.cmdq_tail + 1) % self.ring_pages;
+                    if !saw_any {
+                        orig_func = rpc.function;
+                        orig_seq = rpc.sequence;
+                        saw_any = true;
+                    }
+                    reasm_buf[total_len..total_len + pl.len()].copy_from_slice(pl);
+                    total_len += pl.len();
+                }
+
+                if saw_any {
+                    self.forwarded_funcs.push(orig_func);
+                    if orig_func == gsp_func::GSP_RM_CONTROL && total_len >= 4 {
+                        reasm_buf[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+                    }
+                    let mut splitter = ContinuationSplitter::new(
+                        orig_func,
+                        &reasm_buf[..total_len],
+                        orig_seq,
+                        0,
+                        128,
+                    )
+                    .unwrap();
+                    while let Some((mut rhdr, chunk)) = splitter.next_chunk() {
+                        rhdr.rpc_result = NvStatus::OK.0;
+                        let mut pkt = vec![0u8; MSG_PAGE_BYTES];
+                        let (n, _) =
+                            pack_message_620(&mut pkt, NVDM_TYPE_RM_RPC, &rhdr, chunk, false, None)
+                                .unwrap();
+                        self.msgq_head =
+                            write_ring_pages(msgq_ring, self.ring_pages, self.msgq_head, &pkt[..n])
+                                .unwrap();
+                    }
+                }
+            }
+        }
+
+        let mut srv = RmServer::new();
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+
+        let mut host = MockGspRpcHost {
+            cmdq_head: 0,
+            cmdq_tail: 0,
+            msgq_head: 0,
+            msgq_tail: 0,
+            ring_pages: 16,
+            forwarded_funcs: vec![],
+        };
+        let mut indices = RingIndices::new(16);
+        let mut cmdq = vec![0u8; 16 * MSG_PAGE_BYTES];
+        let mut msgq = vec![0u8; 16 * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+
+        let mut fwd = GspRingForwarder {
+            host: &mut host,
+            indices: &mut indices,
+            cmdq_ring: &mut cmdq,
+            msgq_ring: &mut msgq,
+            scratch: &mut scratch,
+            max_rpc_bytes: 128, // Force multi-packet CONTINUATION_RECORD fragmentation!
+            max_poll_iters: 16,
+        };
+
+        // 1. Alloc client root -> forwards GSP_RM_ALLOC (0x67)
+        let mut root = [0u8; 0x4c];
+        make_nvl_hdr(esc_id::RM_ALLOC_INLINE, 0x4c)
+            .encode(&mut root[..0x30])
+            .unwrap();
+        RmAllocInlineHeader {
+            h_root: 0,
+            h_parent: 0,
+            h_new: 0,
+            class: rm_class::NV01_ROOT_CLIENT,
+            params_size: 4,
+            status: 0,
+        }
+        .encode(&mut root[0x30..0x48])
+        .unwrap();
+        dispatch_escape_with_gsp(&mut srv, Some(gb202), Some(&mut fwd), &mut root).unwrap();
+        let h_client = u32::from_le_bytes(root[0x48..0x4c].try_into().unwrap());
+        assert_ne!(h_client, 0);
+
+        // 2. Flat control (`0x2080_0199`, 256B -> fragmented!) not handled locally forwards to GSP.
+        let flat_len = 0x30 + RmControlInlineHeader::SIZE + 256;
+        let mut flat_ctrl = vec![0u8; flat_len];
+        make_nvl_hdr(esc_id::RM_CONTROL_INLINE, flat_len as u32)
+            .encode(&mut flat_ctrl[..0x30])
+            .unwrap();
+        RmControlInlineHeader {
+            h_client,
+            h_object: h_client,
+            cmd: 0x2080_0199,
+            params_size: 256,
+            status: 0,
+        }
+        .encode(&mut flat_ctrl[0x30..0x44])
+        .unwrap();
+        dispatch_escape_with_gsp(&mut srv, Some(gb202), Some(&mut fwd), &mut flat_ctrl).unwrap();
+        let rsp_hdr = RmControlInlineHeader::decode(&flat_ctrl[0x30..0x44]).unwrap();
+        assert_eq!(rsp_hdr.status, NvStatus::OK.0);
+        assert_eq!(
+            u32::from_le_bytes(flat_ctrl[0x44..0x48].try_into().unwrap()),
+            0xCAFE_BABE
+        );
+
+        // 3. Pointer control (`0x2080_0122` GPU_EXEC_REG_OPS) must NOT be forwarded flat to GSP!
+        let before_count = fwd.host.forwarded_funcs.len();
+        let ptr_len = 0x30 + RmControlInlineHeader::SIZE + 32;
+        let mut ptr_ctrl = vec![0u8; ptr_len];
+        make_nvl_hdr(esc_id::RM_CONTROL_INLINE, ptr_len as u32)
+            .encode(&mut ptr_ctrl[..0x30])
+            .unwrap();
+        RmControlInlineHeader {
+            h_client,
+            h_object: h_client,
+            cmd: 0x2080_0122,
+            params_size: 32,
+            status: 0,
+        }
+        .encode(&mut ptr_ctrl[0x30..0x44])
+        .unwrap();
+        dispatch_escape_with_gsp(&mut srv, Some(gb202), Some(&mut fwd), &mut ptr_ctrl).unwrap();
+        assert_eq!(fwd.host.forwarded_funcs.len(), before_count);
+
+        // 4. RM_FREE forwards `func::FREE` (0x0a)
+        let mut free_pkt = [0u8; 0x40];
+        make_nvl_hdr(esc_id::RM_FREE, 0x40)
+            .encode(&mut free_pkt[..0x30])
+            .unwrap();
+        RmFree {
+            h_root: h_client,
+            h_parent: h_client,
+            h_object: h_client,
+            status: 0,
+        }
+        .encode(&mut free_pkt[0x30..0x40])
+        .unwrap();
+        dispatch_escape_with_gsp(&mut srv, Some(gb202), Some(&mut fwd), &mut free_pkt).unwrap();
+
+        assert_eq!(
+            fwd.host.forwarded_funcs,
+            vec![
+                gsp_func::GSP_RM_ALLOC,
+                gsp_func::GSP_RM_CONTROL,
+                gsp_func::FREE
+            ]
+        );
+        let _ = (MSG_ELEM_HDR_620_NO_ENC, RpcHeader::request(0, 0, 0, 0));
     }
 }

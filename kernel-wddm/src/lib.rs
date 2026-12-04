@@ -7,9 +7,11 @@ pub mod admin;
 pub mod dma;
 pub mod dxgk;
 pub mod firmware;
+pub mod gsp_session;
 mod intrinsics;
 pub mod nt;
 pub mod pci;
+pub mod sync;
 
 use core::panic::PanicInfo;
 use dxgk::initialize_miniport_driver;

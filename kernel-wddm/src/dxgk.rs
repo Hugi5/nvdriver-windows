@@ -5,13 +5,15 @@
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
 use crate::admin::{create_admin_device_and_hook, destroy_admin_device};
+use crate::gsp_session::GspRuntimeSession;
 use crate::nt::{
     CmResourceList, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag, FileObject,
     IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock, IofCallDriver, KEvent,
     KeInitializeEvent, KeWaitForSingleObject, NtStatusRaw, ObfDereferenceObject, Pvoid,
     RtlInitUnicodeString, UnicodeString, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
-use crate::pci::{extract_bars_from_cm_resource_list, MappedBar0};
+use crate::pci::{extract_all_bars_from_cm_resource_list, MappedBar0};
+use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nv_win_abi::wddm::{
@@ -39,7 +41,9 @@ type DxgkInitializeFn = unsafe extern "system" fn(
 #[repr(C)]
 pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
+    pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
+    pub gsp_session: *mut GspRuntimeSession,
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
@@ -546,7 +550,10 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         core::ptr::write_bytes(ctx, 0, 1);
         let c = &mut *ctx;
         c.physical_device_object = physical_device_object;
+        c.state_lock = SpinLock::uninit();
+        c.state_lock.init();
         c.bar0_map = MappedBar0::unmapped();
+        c.gsp_session = GspRuntimeSession::alloc_uninit();
         c.adapter = GpuAdapter::new_added();
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
@@ -567,15 +574,29 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let (bar0, bar1) = unsafe { extract_bars_from_cm_resource_list(translated_resources) };
+    let (bar0, bar1, bar2) =
+        unsafe { extract_all_bars_from_cm_resource_list(translated_resources) };
     let Some(mapped) = (unsafe { MappedBar0::map(bar0) }) else {
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     };
     ctx.bar0_map = mapped;
 
-    if let Err(nv_err) = ctx.adapter.start_with_mmio(bar0, bar1, &ctx.bar0_map) {
-        unsafe { ctx.bar0_map.unmap() };
-        return NtStatus::from_nv_status(nv_err).raw();
+    let identity = match ctx
+        .adapter
+        .start_with_bars_mmio(bar0, bar1, bar2, &ctx.bar0_map)
+    {
+        Ok(id) => id,
+        Err(nv_err) => {
+            unsafe { ctx.bar0_map.unmap() };
+            return NtStatus::from_nv_status(nv_err).raw();
+        }
+    };
+
+    // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + CPU sequencer).
+    // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
+    if !ctx.gsp_session.is_null() {
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        let _ = unsafe { gsp.try_start_live(&mut ctx.bar0_map, identity, bar1.size) };
     }
 
     if !number_of_video_present_sources.is_null() {
@@ -592,6 +613,9 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if !ctx.gsp_session.is_null() {
+        unsafe { (*ctx.gsp_session).release_dma() };
+    }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
     NtStatus::SUCCESS.raw()
@@ -602,6 +626,10 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if !ctx.gsp_session.is_null() {
+        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+        ctx.gsp_session = core::ptr::null_mut();
+    }
     ctx.adapter.remove();
     unsafe { ctx.bar0_map.unmap() };
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
@@ -960,13 +988,27 @@ unsafe extern "system" fn dxgk_ddi_escape(
     }
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let buf = unsafe {
         core::slice::from_raw_parts_mut(
             esc.private_driver_data.cast::<u8>(),
             esc.private_driver_data_size as usize,
         )
     };
-    match dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf) {
+    let res = if !ctx.gsp_session.is_null() {
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        unsafe {
+            gsp.dispatch_escape(
+                &mut ctx.bar0_map,
+                &mut ctx.rm_server,
+                ctx.adapter.identity,
+                buf,
+            )
+        }
+    } else {
+        dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
+    };
+    match res {
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     }
@@ -979,7 +1021,19 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     0
 }
 
-unsafe extern "system" fn dxgk_ddi_dpc_routine(_miniport_device_context: Pvoid) {}
+unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
+    if miniport_device_context.is_null() {
+        return;
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let _guard = unsafe { ctx.state_lock.lock_at_dpc() };
+    if !ctx.gsp_session.is_null() {
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        if gsp.ready {
+            let _ = gsp.live_queue.sync_tail(&ctx.bar0_map);
+        }
+    }
+}
 
 unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     _miniport_device_context: Pvoid,

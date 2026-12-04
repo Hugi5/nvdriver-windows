@@ -9,6 +9,12 @@ use core::mem::offset_of;
 pub type NtStatusRaw = i32;
 pub type Handle = *mut c_void;
 pub type Pvoid = *mut c_void;
+pub type KSpinLock = usize;
+pub type Kirql = u8;
+
+pub const PASSIVE_LEVEL: Kirql = 0;
+pub const APC_LEVEL: Kirql = 1;
+pub const DISPATCH_LEVEL: Kirql = 2;
 
 pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
 pub const PAGE_READWRITE: u32 = 0x04;
@@ -265,6 +271,13 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 
     pub fn IoDeleteSymbolicLink(symbolic_link_name: *const UnicodeString) -> NtStatusRaw;
+
+    pub fn KeInitializeSpinLock(spin_lock: *mut KSpinLock);
+    pub fn KeAcquireSpinLockRaiseToDpc(spin_lock: *mut KSpinLock) -> Kirql;
+    pub fn KeReleaseSpinLock(spin_lock: *mut KSpinLock, new_irql: Kirql);
+    pub fn KeAcquireSpinLockAtDpcLevel(spin_lock: *mut KSpinLock);
+    pub fn KeReleaseSpinLockFromDpcLevel(spin_lock: *mut KSpinLock);
+    pub fn KeGetCurrentIrql() -> Kirql;
 
     pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
     pub fn KeWaitForSingleObject(

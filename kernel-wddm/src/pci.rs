@@ -65,20 +65,21 @@ impl MmioAccess for MappedBar0 {
     }
 }
 
-/// Extracts the first two PCI memory BARs (BAR0 MMIO registers, BAR1 framebuffer aperture)
-/// from a Windows PnP `CM_RESOURCE_LIST`.
-pub unsafe fn extract_bars_from_cm_resource_list(
+/// Extracts the first three PCI memory BARs (BAR0 MMIO registers, BAR1 framebuffer aperture,
+/// BAR2/BAR3 instance memory aperture) from a Windows PnP `CM_RESOURCE_LIST`.
+pub unsafe fn extract_all_bars_from_cm_resource_list(
     list: *const CmResourceList,
-) -> (PciResourceBar, PciResourceBar) {
+) -> (PciResourceBar, PciResourceBar, PciResourceBar) {
     let mut bar0 = PciResourceBar::default();
     let mut bar1 = PciResourceBar::default();
+    let mut bar2 = PciResourceBar::default();
     if list.is_null() {
-        return (bar0, bar1);
+        return (bar0, bar1, bar2);
     }
 
     let full_count = unsafe { (*list).count };
     if full_count == 0 {
-        return (bar0, bar1);
+        return (bar0, bar1, bar2);
     }
 
     let partial_list = unsafe { &(*list).list[0].partial_resource_list };
@@ -118,10 +119,21 @@ pub unsafe fn extract_bars_from_cm_resource_list(
             bar0 = bar;
         } else if found == 1 {
             bar1 = bar;
+        } else if found == 2 {
+            bar2 = bar;
             break;
         }
         found += 1;
     }
 
+    (bar0, bar1, bar2)
+}
+
+/// Extracts the first two PCI memory BARs (BAR0 MMIO registers, BAR1 framebuffer aperture)
+/// from a Windows PnP `CM_RESOURCE_LIST`.
+pub unsafe fn extract_bars_from_cm_resource_list(
+    list: *const CmResourceList,
+) -> (PciResourceBar, PciResourceBar) {
+    let (bar0, bar1, _bar2) = unsafe { extract_all_bars_from_cm_resource_list(list) };
     (bar0, bar1)
 }
