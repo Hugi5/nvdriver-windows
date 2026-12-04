@@ -1,0 +1,54 @@
+name: Real-Silicon GPU Bring-up Report
+description: Report WDDM load, telemetry, CUDA, desktop display, or graphics bring-up results on physical NVIDIA hardware (VFIO Windows VM or bare metal).
+labels: ["bring-up"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing `nvdriver-windows` on physical silicon! Always prefer disposable VFIO Windows VMs (QEMU/KVM or Hyper-V DDA) with KDNET WinDbg attached so a kernel bugcheck (BSOD) does not disrupt your host machine.
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, PCI ID, VBIOS & VRAM
+      placeholder: "e.g. RTX 3080 Ti (GA102, 10de:2208), 12 GiB, VBIOS 94.02.71.00.xx"
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Test environment
+      options:
+        - Disposable VFIO QEMU/KVM Windows VM (recommended)
+        - Hyper-V Discrete Device Assignment (DDA) VM
+        - Bare metal Windows (dedicated test machine, iGPU primary display)
+        - Bare metal Windows (single GPU)
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: Windows build, WDDM version, WDK, rustc & nvdriver-windows commit
+      placeholder: "e.g. Win11 24H2 (26100), WDDM 3.2, WDK 10.0.26100, rustc 1.xx, commit 576a066"
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Milestones reached
+      options:
+        - label: Offline gate passes (`cargo fmt`, `cargo clippy`, `cargo test`)
+        - label: "`nvdriver_wddm.sys` loads and binds GPU cleanly in Device Manager (no BSOD)"
+        - label: First-open / Pre-GSP or GSP-RM boot completes (`DbgPrint` / WinDbg clean)
+        - label: "`nvidia-smi` / NVML reports GPU & live telemetry"
+        - label: CUDA smoke test passes
+        - label: Windows desktop output (WDDM VidPn / DWM) works
+        - label: Graphics (Direct3D 11/12, Vulkan, or OpenGL) smoke test passes
+        - label: Clean driver disable/unload in Device Manager
+  - type: textarea
+    id: logs
+    attributes:
+      label: WinDbg logs, Event Viewer entries, and failing DDI/RM calls
+      description: Include relevant `DbgPrint` lines, `!analyze -v` (if bugcheck occurred), and any non-zero `NTSTATUS`/`NV_STATUS` codes.
+      render: text
+    validations:
+      required: true

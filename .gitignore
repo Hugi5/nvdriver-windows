@@ -1,20 +1,30 @@
-# Build artifacts
+# Rust / Cargo
 /target/
 /kernel-wddm/target/
+**/*.rs.bk
+
+# Windows Driver Kit (WDK) / PE-COFF build outputs
+**/_out/
 *.sys
 *.pdb
-*.lib
-*.exp
-*.obj
 *.cat
 *.cer
 *.pfx
 *.pvk
 *.spc
+*.obj
+*.lib
+*.exp
+*.dll
+*.exe
+*.ilk
+*.iobj
+*.ipdb
+*.tlog
+*.log
+*.dmp
 
 # Never commit proprietary driver installers, extracted reference binaries, or firmware blobs
-*.exe
-*.dll
 *.bin
 *.fw
 /nvdriver-ref/
@@ -23,7 +33,27 @@
 # Python / OS / Editor
 __pycache__/
 *.pyc
+*.pyo
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+
+# Local scratch, staging, captures & hardware run logs
+/_stage/
+/tmp/
+/reports/build-*.log
+/reports/windbg-*.log
+/reports/vfio-guest-*.log
+/reports/vfio-guest-*.json
+/reports/stock-*.json
+/reports/stock-*.txt
+/captures/.build/
+/captures/ours/
+/captures/stock/
+/captures/baseline/
+/captures/desktop/
+/captures/*.jsonl
+/captures/*.etl
+/captures/*.stdout
+/captures/*.stderr

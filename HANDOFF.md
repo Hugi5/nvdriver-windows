@@ -1,10 +1,13 @@
-# nvdriver-windows: handoff
+# Engineering Handoff Log (`nvdriver-windows`)
 
-Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `nvdriver`.
+Running engineering log for `nvdriver-windows` (latest status at the top). Update this file before any live VFIO Windows VM or bare-metal hardware bring-up run so exact commit SHAs, test environments, and artifact digests are persisted on disk before any potential bugcheck.
 
-## 0. Latest Status (2026-12-03 — REA Wave 3 Complete)
+---
 
-- **REA Wave 3 (`\Device\NvAdminDevice` `MajorFunction` hook-and-chain IRP dispatch, `DriverCaps`/`QuerySegment4`, `gsp_image` ELF64 parser verified against real `621.47` `gsp_ga10x.bin`, and `GB202` FSP Chain-of-Trust booter) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `12,800` bytes, SHA-256 `0dca6a106c71c54ba537d75056b76a97cbb74817e3b2f0818267b267e87d1218`, `ntoskrnl.exe` only (17 imports), `largest_stack: 120`, `simd_instructions: 0`, `13/13` Rust tests + `7/7` PE gate self-tests):**
+## 0. Latest Status (2026-12-03 — REA Wave 3 Complete + Repo Governance Merged)
+
+- **Integrated `origin/main` governance, templates, GPU Support Matrix README, and Windows docs (`18977ef`, `576a066`, `89606a7`) with local Bootstrap + REA Waves 1–3 (`c58343f`..`2d7d800`).**
+- **REA Wave 3 (`2d7d800` — `\Device\NvAdminDevice` `MajorFunction` hook-and-chain IRP dispatch, `DriverCaps`/`QuerySegment4`, `gsp_image` ELF64 parser verified against real `621.47` `gsp_ga10x.bin`, and `GB202` FSP Chain-of-Trust booter) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `12,800` bytes, SHA-256 `0dca6a106c71c54ba537d75056b76a97cbb74817e3b2f0818267b267e87d1218`, `ntoskrnl.exe` only (17 imports), `largest_stack: 120`, `simd_instructions: 0`, `13/13` Rust tests + `7/7` PE gate self-tests):**
   - **Exact `DriverObject->MajorFunction` hook-and-chain (`kernel-wddm/src/admin.rs`, `kernel-wddm/src/nt.rs`):** Verified x64 NT struct offsets directly against `621.47` `nvlddmkm.sys` (`0x141996c70`, `0x141997ed0`, `0x1461f05bd`) with compile-time `offset_of!` proofs (`DriverObject+0x70`, `DeviceObject+0x48`, `Irp+0x18/+0x30/+0xb8`, `IoStackLocation+0x00/+0x08/+0x10/+0x18`). `nvwin_major_dispatch` intercepts `DeviceType == 0x90DE` (`IRP_MJ_CREATE`/`CLOSE`/`DEVICE_CONTROL(0x08DE0008)` -> `RmServer::dispatch_admin_ioctl`) and chains all other IRPs directly to `dxgkrnl`'s saved `MajorFunction[mj]`.
   - **`DxgkDdiQueryAdapterInfo` (`Type = 1` `DriverCaps` & `Type = 24` `QuerySegment4`, `kernel-wddm/src/dxgk.rs`, `src/nvidia/src/rmapi.rs`):** Added WDDM 3.x `DriverCaps` (64-bit DMA ceiling, `VirtualAddressingSupported | GpuMmuSupported` bits 10..11 at `+0x44` verified from `nvlddmkm.sys` `0x14195f491`) and `QuerySegment4` header (`NbSegment = 2`, paging buffer segment 1).
   - **Ported `gsp_image.rs` & verified against real `621.47` `gsp_ga10x.bin` (`src/nvidia/src/gpu/gsp_image.rs`):** Zero-allocation `#![no_std]` `#![forbid(unsafe_code)]` ELF64 parser verified live against external `C:\Users\Eric\nvdriver-ref\621.47\Display.Driver\gsp_ga10x.bin` (`.fwversion = "620.85.01"`, `.fwsignature_gb20x` `0x1000` B, `.fwsignature_gr10x` `0x1000` B, `.fwimage` `> 16 MiB`).
@@ -33,10 +36,10 @@ Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `
 ### Previous Milestone (2026-12-03 — Bootstrap Milestone 0, `c58343f`)
 
 - **Repository layout, REA baseline, pure-Rust `#![no_std]` WDDM miniport skeleton (`nvdriver_wddm.sys`), and full offline validation gate bootstrapped and passing.**
-- **Repo organization aligned 1:1 with [`nvdriver`](../nvdriver):**
+- **Repo organization aligned 1:1 with [`nvdriver`](https://github.com/nvdriver/nvdriver):**
   - `src/common/abi/` (`nv-win-abi`): `#![no_std]` `#![forbid(unsafe_code)]` wire codecs (`Wire`, `NvStatus`, `NtStatus`, `DxgkEscapeHeader`, `D3dKmtEscapeEnvelope`, `RmControl`, `RmAlloc`, `RmFree`, `PciResourceBar`) with exact `size_of` / `offset_of` layout tests.
   - `src/nvidia/` (`nv-win-core`): `#![no_std]` `#![forbid(unsafe_code)]` OS-agnostic GPU core (`hardware`, `gpu`, `gpu::chip_arch`, `gpu::gsp_boot`, `rmapi`) aligned directly with `nvdriver`'s `BootId::decode`, `ArchFamily` (`Maxwell1..Rubin`), `MmuFormat::Ver3`, and R620/R580 GSP-RM profiles, with RTX 5090 (`0x2b85`, `GB202`, `Blackwell2`) as primary test target.
-  - `kernel-wddm/` (`nvdriver_wddm.sys`): **100% pure `#![no_std]` Rust** WDDM kernel-mode miniport skeleton implementing `DriverEntry`, `DxgkInitialize` over `\Device\DxgKrnl`, `DRIVER_INITIALIZATION_DATA` callback table (`DxgkDdiAddDevice`, `DxgkDdiStartDevice`, `DxgkDdiStopDevice`, `DxgkDdiRemoveDevice`, `DxgkDdiUnload`, `DxgkDdiQueryAdapterInfo`, `DxgkDdiEscape`, `DxgkDdiInterruptRoutine`, `DxgkDdiDpcRoutine`, `DxgkDdiResetFromTimeout`, `DxgkDdiRestartFromTimeout`, `DxgkDdiSetPowerState`, `DxgkDdiQueryChildRelations`, `DxgkDdiQueryChildStatus`), PCIe BAR0/BAR1 MMIO helpers (`PMC_BOOT_0` / `PMC_BOOT_42`), and runtime DriverStore GSP firmware loading (`ZwCreateFile`).
+  - `kernel-wddm/` (`nvdriver_wddm.sys`): **100% pure `#![no_std]` Rust** WDDM kernel-mode miniport skeleton implementing `DriverEntry`, `DxgkInitialize` over `\Device\DxgKrnl`, `DRIVER_INITIALIZATION_DATA` callback table, PCIe BAR0/BAR1 MMIO helpers (`PMC_BOOT_0` / `PMC_BOOT_42`), and runtime DriverStore GSP firmware loading (`ZwCreateFile`).
   - `tools/build_sys.ps1`, `tools/check_kernel_module.py`, `tests/kernel-module-gate/test_pe_gate_cases.py`, `tools/validate_all.ps1`: Full build + PE32+ kernel ABI/hygiene gate.
 - **REA Reference Matrix Extracted (outside git at `C:\Users\Eric\nvdriver-ref\`):**
   - `621.47` GeForce Game Ready (R620 WDDM — primary RTX 5090 `GB202` target)
@@ -49,11 +52,16 @@ Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `
   - Toolchain: `rustc 1.100.1`, LLVM (`clang`, `lld-link`, `llvm-dlltool`, `llvm-objdump`, `llvm-readobj`), MSVC BuildTools `link.exe`/`lib.exe`, Windows SDK `10.0.26100.0` (`signtool.exe`), Python 3.14.
   - Note: WDK `km` headers/libs (`10.0.26100.0\km\`) are not yet installed; `kernel-wddm/build.rs` auto-detects WDK when present and generates clean `.lib` import stubs from `kernel-wddm/defs/*.def` via `llvm-dlltool` in the meantime.
 
-## 1. Next Engineering Steps (REA Wave 2 -> Phase 2)
+---
 
-1. **REA the `18` RM `0x0500_xxxx` escapes and `0x01000001` KMD adapter escape in `621.47` `nvcuda64.dll` / `nvlddmkm.sys`:**
-   - Map each `0x0500_xxxx` opcode (`0x05000003`, `0x0500000c`, `0x05000024`, `0x0500002a`, `0x0500002b`, `0x0500002c`, etc.) to its exact RM call (`NV_ESC_RM_ALLOC`, `NV_ESC_RM_CONTROL`, `NV_ESC_RM_FREE`, `MAP_MEMORY`, etc.) and payload layout.
-   - Implement `\\.\NvAdminDevice` control device creation & `IRP_MJ_DEVICE_CONTROL(0x08DE0008)` in `kernel-wddm` alongside `DxgkDdiEscape`.
-2. **REA `DxgkDdiQueryAdapterInfo` (`0x14195f0e0` in `nvlddmkm.sys`) for `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`), `DriverCaps` (`Type = 1`), and `QuerySegment4` (`Type = 24`).**
-3. **Port `nvdriver`'s `GB202` R620 GSP-RM firmware unpack/WPR2/sequencer/booter core (`gsp_boot`, `gsp_image`, `gsp_transport`, `rmapi`) into `src/nvidia/`.**
-4. **Install WDK `10.0.26100.0` (for `inf2cat.exe` / optional `displib.lib`), attach RTX 5090 (`10DE:2B85`) via VFIO to this Windows VM, and capture canonical stock `621.47` transcripts before first live `nvdriver_wddm.sys` load.**
+## 1. Next Engineering Steps (Waves 4–7 -> Phase 2)
+
+1. **Wave 4 — Windows Coherent DMA + GSP-RM Transport Ring (`gsp_transport.rs`) & Offline `GB202` Boot Sequencer:**
+   - Implement `kernel-wddm/src/dma.rs` (`MmAllocateContiguousMemorySpecifyCache` / `MmGetPhysicalAddress` / `MmFreeContiguousMemorySpecifyCache` + 2-level radix3 page table builder) and port `src/nvidia/src/gpu/gsp_transport.rs` with an offline fake-GSP `GB202` end-to-end boot test.
+2. **Wave 5 — Complete Remaining RM (`0x0500_xxxx`) & KMD (`0x01000001`) Escape Opcodes:**
+   - REA the remaining `12` `0x0500_xxxx` opcodes and `0x01000001` in `621.47` `nvcuda64.dll` / `nvlddmkm.sys` (memory alloc, map/unmap CPU & DMA, VID heap, I2C, version check).
+3. **Wave 6 — Core RM Controls + Full Multi-Arch PCI Table (`Maxwell` -> `Rubin`) + R580 vs R620 Escape Diff:**
+   - Port core `NV0000`/`NV0080`/`NV2080` RM controls, expand `src/nvidia/src/gpu/chip_arch.rs` with full discrete PCI IDs (Maxwell–Rubin), and cross-check `582.78` vs `621.47` escape contracts.
+4. **Wave 7 — WDDM 3.3 Device / Allocation / Context / Paging / Submit / Interrupt DDI Slots:**
+   - REA exact `DRIVER_INITIALIZATION_DATA` offsets (`+0x118..+0x608`) in `621.47` `nvlddmkm.sys` and wire clean pure-Rust WDDM stubs + `DxgkDdiInterruptRoutine`/`DpcRoutine` + `StartDevice` PCI resource parsing.
+5. **Hardware Bring-Up Prep:** Install WDK `10.0.26100.0` (optional `inf2cat.exe` / `displib.lib`), attach RTX 5090 (`10DE:2B85`) via VFIO to a disposable Windows VM with KDNET WinDbg, and capture canonical stock `621.47` transcripts before first live `nvdriver_wddm.sys` load.

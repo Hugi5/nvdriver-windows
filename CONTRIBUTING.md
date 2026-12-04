@@ -1,0 +1,49 @@
+# Contributing to `nvdriver-windows`
+
+Thank you for contributing to `nvdriver-windows` (`nvdriver_wddm.sys`)! This guide outlines our engineering standards so pull requests stay clean, verifiable, and safe to merge.
+
+## Core Principles
+
+1. **Clean-Room MIT Implementation:** Never copy proprietary NVIDIA or Microsoft source code, binaries, firmware blobs, SDK headers, or machine code into the repository. Derive exact algorithms, WDDM DDI behavior, register sequences, struct layouts, and error-status ordering through public WDK documentation and static reverse engineering (REA), then implement them cleanly in `#![no_std]` Rust.
+2. **100% Pure Rust End-to-End (No C/C++ Driver Code):** Both the shared OS-independent GPU hardware core (aligned with [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)) and the Windows WDDM kernel-mode miniport (`nvdriver_wddm.sys`) are written entirely in Rust using [`windows-drivers-rs`](https://github.com/microsoft/windows-drivers-rs). Keep `unsafe` confined to thin WDK FFI, MMIO, DMA, and IRQ adapters.
+3. **Exact-Logic Parity (No Guessing or Stubs):** Before modifying WDDM DDI handlers (`DxgkDdi*`), `DxgkDdiEscape` / RM controls, VidMm/VidSch paths, VidPn display logic, MMU page-table formats, FIFO/runlists, or Pre-GSP/GSP-RM boot sequences, verify exact field offsets, bitmasks, IRQL requirements, `NTSTATUS`/`NV_STATUS` codes, and hardware register sequences first.
+4. **No Artificial Restrictions:** Match hardware behavior faithfully, but do not reproduce NVIDIA's software-only product-tier, brand, virtualization, or chipset lockouts (see [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)).
+5. **Keep Evidence Categories Separate:** In commit messages, PR descriptions, and comments, distinguish static analysis/emulation (`[A]`/`[D]`/`[E]`), observed stock Windows driver behavior (`[T]`/`[O]`), offline unit/mock/oracle tests, disposable VFIO Windows VM runs, and bare-metal physical silicon runs. Never claim verification that was not actually run.
+
+## Strict Windows Kernel-Driver Hygiene Rules
+
+`nvdriver_wddm.sys` is a `#![no_std]` Rust Windows WDDM kernel-mode miniport linked against `dxgkrnl.sys` / `ntoskrnl.exe`:
+
+- **Zero** C/C++ driver source files
+- **Zero** unwind tables (`panic = "abort"`) across WDK / `dxgkrnl.sys` FFI boundaries
+- **Every function stack frame `<= 1,024` bytes** (Windows x64 kernel stacks are ~24 KiB; allocate large state in non-paged pool and initialize in place)
+- **Strict IRQL discipline:** Never allocate paged pool, acquire pageable locks (`FAST_MUTEX`/`ERESOURCE`), wait, or touch pageable memory at `>= DISPATCH_LEVEL` or `DIRQL`
+- **Zero** unintended floating-point / SIMD instructions in kernel paths (guard any required extended state with `KeSaveExtendedProcessorState` / `KeRestoreExtendedProcessorState`)
+- **Clean resource teardown & TDR recovery:** Every allocation, MDL, BAR mapping, interrupt, and handle must unwind cleanly on error, `DxgkDdiResetFromTimeout`, `DxgkDdiStopDevice`, and `DxgkDdiRemoveDevice`
+
+## Local Validation Gate
+
+Before opening a pull request, run the offline build and test checks (once the Rust workspace is initialized; these do not require Administrator privileges or loading a kernel driver):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+When the Windows WDK / `cargo-wdk` build pipeline is configured, also build and audit `nvdriver_wddm.sys` against the binary hygiene gate and run any offline WDDM/GSP oracle tests (see [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md)).
+
+## Hardware Testing Safety
+
+- **Always prefer a disposable VFIO Windows VM** (QEMU/KVM on Linux host or Hyper-V DDA) with test-signing and KDNET WinDbg enabled rather than bare metal (see [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)).
+- Never force a PCI bus reset on a GPU bound to stock `nvlddmkm.sys` (or Linux `nvidia.ko` on a VFIO host).
+- Never modify host Secure Boot / `bcdedit` settings unless you are working on a dedicated test machine.
+- After VM or hardware runs, verify clean driver unload/disable in Device Manager and attach exact Windows build, WDK version, commit SHA, GPU PCI ID, and WinDbg / Event Viewer logs to your issue or PR.
+
+## Pull Request Guidelines
+
+- **Keep PRs focused and atomic:** One issue or tightly related change per PR so reviews and rebases against `main` stay fast.
+- **Stay in sync with `main`:** Fetch and rebase on `origin/main` before pushing.
+- **Add unit tests:** Every bug fix or new subsystem behavior should include host unit tests (`cargo test`) that fail without the fix and pass with it.
+- **WDK & Windows compatibility:** Read [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md) before adding OS-version checks or WDDM DDI bindings.
+- **Automated review gate:** All PRs with code changes require a completed CodeRabbit review (or Greptile review if CodeRabbit is rate-limited) on the latest commit with all actionable findings resolved before merge (see [AGENTS.md](AGENTS.md)).

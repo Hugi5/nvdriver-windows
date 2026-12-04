@@ -1,0 +1,48 @@
+# Windows WDK, WDDM & `windows-drivers-rs` Compatibility Notes
+
+Compatibility rules, target Windows/WDDM baselines, and kernel-mode constraints for `nvdriver_wddm.sys` (`nvdriver-windows`).
+
+Read this document before adding Windows OS-version checks, WDDM DDI version gates, or new `windows-drivers-rs` FFI bindings.
+
+---
+
+## Target OS & WDDM Baselines
+
+| Target Platform | Architecture | WDDM Baseline | Status |
+|---|---|---|---|
+| **Windows 11 (23H2 / 24H2+)** | `x86_64` (`x86_64-pc-windows-msvc`) | WDDM 3.1 / 3.2 | Primary target (Phase 1–4) |
+| **Windows 10 (22H2)** | `x86_64` (`x86_64-pc-windows-msvc`) | WDDM 2.7 | Planned compatibility target |
+| **Windows 11 ARM64** | `aarch64` (`aarch64-pc-windows-msvc`) | WDDM 3.1+ | Future PCIe ARM64 target |
+
+---
+
+## Pure-Rust WDK Integration Rules
+
+1. **100% Pure Rust (`#![no_std]`) via `windows-drivers-rs`:**
+   - Use Microsoft's [`windows-drivers-rs`](https://github.com/microsoft/windows-drivers-rs) (`wdk`, `wdk-sys`, `wdk-alloc`, `wdk-panic`, `cargo-wdk`) rather than hand-written C/C++ shims.
+   - Keep `wdk-sys` `unsafe` calls wrapped in small, audited safe Rust adapter modules.
+2. **Prefer runtime DDI negotiation over compile-time OS `#ifdef`s:**
+   - WDDM negotiates feature levels cleanly through `DXGK_DRIVER_INITIALIZATION_DATA` / `DRIVER_INITIALIZATION_DATA` (`Version = DXGKDDI_INTERFACE_VERSION_*`) and `DxgkDdiQueryAdapterInfo` / `DxgkDdiGetNodeMetadata`.
+   - Use `MmGetSystemRoutineAddress` / `RtlGetVersion` only when an optional kernel export is unavailable on older Windows 10 builds; document every fallback in the table below.
+3. **Strict IRQL discipline on every WDDM DDI:**
+   - Document the exact IRQL contract in doc-comments on every `DxgkDdi*` callback:
+     - `PASSIVE_LEVEL`: `DriverEntry`, `DxgkDdiAddDevice`, `DxgkDdiStartDevice`, `DxgkDdiStopDevice`, `DxgkDdiRemoveDevice`, `DxgkDdiQueryAdapterInfo`, `DxgkDdiEscape`, VidPn topology callbacks.
+     - `DISPATCH_LEVEL` / `DPC`: `DxgkDdiDpcRoutine`, `DxgkDdiSubmitCommand`, `DxgkDdiPreemptCommand`, `DxgkDdiBuildPagingBuffer` (check WDK contract per DDI; never touch paged pool or wait).
+     - `DIRQL` (device interrupt level): `DxgkDdiInterruptRoutine` — read/ack hardware interrupt registers only, queue DPC via `DxgkCbQueueDpc`, zero allocations, zero blocking locks.
+4. **Kernel stack & floating-point / SIMD rules:**
+   - Keep every kernel function stack frame `<= 1,024` bytes (`#[inline(never)]` + `ExAllocatePool2` non-paged allocations initialized in place).
+   - Never rely on implicit SSE/AVX/x87 codegen in kernel paths without explicit `KeSaveExtendedProcessorState` / `KeRestoreExtendedProcessorState` guards.
+   - Enforce `panic = "abort"` and zero unwind tables across all WDK / `dxgkrnl.sys` FFI boundaries.
+5. **Driver signing & HVCI:**
+   - Development and VFIO VM bring-up use Microsoft's documented test-signing mode (`bcdedit /set testsigning on`) inside dedicated test VMs — never undocumented signing bypasses.
+   - Code and pool allocations should remain HVCI / Code Integrity clean from day one (use `POOL_FLAG_NON_PAGED` NX pool via `ExAllocatePool2`; never allocate RWX memory).
+
+---
+
+## Version-Specific Guards & Fallbacks
+
+*(This table will track every Windows/WDK version guard or optional dynamic import added during Phase 1–4 implementation.)*
+
+| Symbol / DDI | Minimum OS / WDDM | Fallback / Guard | Site |
+|---|---|---|---|
+| *(None yet — Phase 1 foundation)* | — | — | — |

@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a WDK build failure, WDDM runtime error, BSOD/TDR, or parity divergence against stock NVIDIA Windows drivers.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check existing open issues and PRs before filing. Include exact GPU hardware, Windows build, WDK version, commit SHA, and WinDbg / Event Viewer logs so maintainers can reproduce or trace the bug.
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model & PCI ID
+      description: From Device Manager (Hardware IDs) or `Get-PnpDevice -Class Display | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_HardwareIds`
+      placeholder: "e.g. RTX 4090 (PCI\\VEN_10DE&DEV_2684), Tesla V100 (PCI\\VEN_10DE&DEV_1DB5)"
+    validations:
+      required: true
+  - type: input
+    id: windows_env
+    attributes:
+      label: Windows version/build, WDDM version & WDK/rustc version
+      description: Output of `winver` / `dxdiag` (WDDM version), WDK build, and `rustc --version`
+      placeholder: "e.g. Windows 11 24H2 (26100.xxxx), WDDM 3.2, WDK 10.0.26100, rustc 1.xx"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Stock NVIDIA Windows driver version & nvdriver-windows commit SHA
+      description: Output of `git rev-parse --short HEAD` and stock NVIDIA driver version used for comparison (if any)
+      placeholder: "e.g. stock 580.xx, nvdriver-windows 576a066"
+    validations:
+      required: true
+  - type: input
+    id: launch_env
+    attributes:
+      label: Environment & configuration
+      description: VFIO QEMU/KVM VM, Hyper-V DDA, or bare metal; test-signing / KDNET / registry parameters used
+      placeholder: "e.g. QEMU/KVM VFIO Windows 11 VM, testsigning ON, KDNET attached"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce & observed behavior
+      description: What happened vs. what the stock NVIDIA Windows driver (`nvlddmkm.sys`) does on the same setup?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: WinDbg / Event Viewer / bugcheck (`!analyze -v`) & build output
+      description: Paste relevant WinDbg KD output, `DbgPrint` traces, `NTSTATUS`/`NV_STATUS` codes, or `cargo`/`cargo-wdk` build errors.
+      render: text
+    validations:
+      required: true
