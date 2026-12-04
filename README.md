@@ -32,6 +32,59 @@
 
 ---
 
+## GPU Support Matrix
+
+Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to oldest (Maxwell 1), split by silicon family and whether the card has physical display outputs.
+
+- **Core:** WDDM kernel miniport bring-up, Pre-GSP/GSP-RM boot, `nvidia-smi`/NVML, telemetry, clocks and power
+- **CUDA:** compute, PyTorch, `llama.cpp`, NVENC/NVDEC
+- **Graphics:** Direct3D 11/12, Vulkan, and OpenGL 3D rendering
+- **Display:** Windows desktop video output (WDDM VidPn, DWM, DP/HDMI/eDP, HDR, VRR/G-Sync)
+- **vs. Proprietary:** measured speedup over the proprietary NVIDIA Windows driver
+
+**Legend:** *(blank)* = supported target, not started · <img src="assets/dial-25.svg" width="16" height="16" alt="25%" align="absmiddle" /> **25%** = offline HAL/firmware wired · <img src="assets/dial-50.svg" width="16" height="16" alt="50%" align="absmiddle" /> **50%** = active silicon bring-up · <img src="assets/dial-75.svg" width="16" height="16" alt="75%" align="absmiddle" /> **75%** = working on silicon (some dies or partial features) · <img src="assets/dial-100.svg" width="16" height="16" alt="100%" align="absmiddle" /> **100%** = verified on silicon · `n/a` = no physical video outputs.
+
+| GPU Series | Arch / Silicon | Core | CUDA | Graphics | Display | vs. Proprietary |
+|---|---|:---:|:---:|:---:|:---:|:---:|
+| **Rubin Datacenter** (`GR100`) | Rubin (`GR100`) | | | | `n/a` | |
+| **Blackwell Datacenter** (`GB300`, `GB200`, `B300`, `B200`, `B100`) | Blackwell 1 (`GB100`/`GB102`) | | | | `n/a` | |
+| **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | | | | `n/a` | |
+| **RTX PRO Blackwell Workstation** (`6000`–`500`, Desktop & Laptop) | Blackwell 2 (`GB202`–`GB207`) | | | | | |
+| **GeForce RTX 50 Series** (`5090`–`5050`, Desktop & Laptop; `GB10`) | Blackwell 2 (`GB202`–`GB207`/`GB10B`) | | | | | |
+| **Hopper Datacenter** (`GH200`, `H200`, `H100`, `H800`, `H20`) | Hopper (`GH100`) | | | | `n/a` | |
+| **Ada Datacenter Headless** (`L20`, `L4`, `L2`) | Ada (`AD104`/`AD107`) | | | | `n/a` | |
+| **Ada Workstation & Display Datacenter** (`L40S`, `L40`, `RTX 6000`–`500 Ada`) | Ada (`AD102`–`AD107`) | | | | | |
+| **GeForce RTX 40 Series** (`4090`–`4050`, Desktop & Laptop) | Ada (`AD102`–`AD107`) | | | | | |
+| **Ampere Datacenter HBM** (`A100`, `A800`, `A30`) | Ampere (`GA100`) | | | | `n/a` | |
+| **Ampere Datacenter PCIe Headless** (`A16`, `A10`, `A10G`, `A2`) | Ampere (`GA102`/`GA107`) | | | | `n/a` | |
+| **Ampere Workstation & Display Datacenter** (`A40`, `RTX A6000`–`A400`) | Ampere (`GA102`–`GA107`) | | | | | |
+| **GeForce RTX 30 Series** (`3090 Ti`–`3050`, `RTX 2050`/`MX570`) | Ampere (`GA102`–`GA107`) | | | | | |
+| **Ampere Mining** (`CMP 170HX`, `90HX`, `70HX`) | Ampere (`GA100`/`GA102`/`GA104`) | | | | `n/a` | |
+| **Tesla T4** | Turing (`TU104`) | | | | `n/a` | |
+| **Quadro RTX / TITAN RTX / T-Series** (`RTX 8000`–`3000`, `T1200`–`T400`) | Turing (`TU102`–`TU117`) | | | | | |
+| **GeForce RTX 20 Series** (`2080 Ti`–`2060`, Desktop & Laptop) | Turing (`TU102`–`TU106`) | | | | | |
+| **GeForce GTX 16 Series** (`1660 Ti`–`1630`, Desktop & Laptop; `MX550`/`MX450`) | Turing (`TU116`–`TU117`) | | | | | |
+| **Turing Mining** (`CMP 50HX`, `40HX`, `30HX`) | Turing (`TU102`/`TU106`/`TU116`) | | | | `n/a` | |
+| **Tesla V100** (`SXM2`, `SXM3`, `PCIe 16GB/32GB`, `V100S`) | Volta (`GV100`) | | | | `n/a` | |
+| **Quadro GV100 / TITAN V** | Volta (`GV100`) | | | | | |
+| **CMP 100-210** | Volta (`GV100`) | | | | `n/a` | |
+| **Tesla P100** (`SXM2`, `PCIe 12GB/16GB`) | Pascal (`GP100`) | | | | `n/a` | |
+| **Tesla P40 / P6 / P4** | Pascal (`GP102`/`GP104`) | | | | `n/a` | |
+| **Quadro Pascal & TITAN** (`Quadro GP100`, `P6000`–`P400`, `TITAN Xp`, `TITAN X`) | Pascal (`GP100`–`GP107`) | | | | | |
+| **GeForce GTX 10 / GT 10 Series** (`1080 Ti`–`1010`, Desktop & Laptop; `MX350`–`MX150`) | Pascal (`GP102`–`GP108`) | | | | | |
+| **Pascal Mining** (`P102-100`, `P104-100`, `P106-100`, `P106-090`) | Pascal (`GP102`–`GP106`) | | | | `n/a` | |
+| **Tesla Maxwell** (`M60`, `M40`, `M10`, `M6`, `M4`) | Maxwell 2/1 (`GM20x`/`GM107`) | | | | `n/a` | |
+| **Quadro Maxwell & TITAN** (`M6000`–`M520`, `K2200`–`K620`, `NVS 810`, `GTX TITAN X`) | Maxwell 2/1 (`GM20x`/`GM107`) | | | | | |
+| **GeForce GTX 900 Series** (`980 Ti`–`950`, Desktop & Laptop) | Maxwell 2 (`GM200`–`GM206`) | | | | | |
+| **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`MX130`/`MX110`) | Maxwell 1 (`GM107`–`GM108`) | | | | | |
+
+Notes:
+- **vs. Proprietary** will show real-silicon deltas vs. stock NVIDIA Windows drivers as head-to-head benchmarks are run.
+- **Older GPUs:** Pre-Maxwell GPUs (Kepler, Fermi, Tesla) are outside the driver scope.
+- Progress will be updated here as Windows WDDM bring-up, CUDA, graphics, and display milestones are verified on physical hardware.
+
+---
+
 ## High-Level Architecture
 
 ```mermaid
