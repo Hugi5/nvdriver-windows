@@ -4,8 +4,13 @@ EXPORTS
     ExAllocatePool2
     ExFreePoolWithTag
     IoBuildDeviceIoControlRequest
+    IoCreateDevice
+    IoCreateSymbolicLink
+    IoDeleteDevice
+    IoDeleteSymbolicLink
     IoGetDeviceObjectPointer
     IofCallDriver
+    IofCompleteRequest
     KeBugCheckEx
     KeInitializeEvent
     KeWaitForSingleObject

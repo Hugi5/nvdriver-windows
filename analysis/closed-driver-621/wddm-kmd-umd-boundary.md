@@ -64,7 +64,27 @@ Evidence tag: `[A]` Static REA inspection (`inspect_pe_imports`, `inspect_native
   - `+0x10`: `escape_id` (`57` distinct opcodes cataloged in `nvcuda64.dll`: `37` KMD `0x0100_xxxx`, `2` Common `0x0200_xxxx`, `18` RM `0x0500_xxxx`)
   - `+0x20`: `context_id` (preserved across zeroing in `0x180283f74`)
 
+### 4.3 Verified `0x0500_xxxx` RM Escape Opcodes & `UMDRIVERPRIVATE` (`[A]`)
+- Verified directly in `621.47` `nvcuda64.dll` (`0x180413290..0x180414c10`, all routed through `DeviceIoControl(0x08DE0008)` on `\\.\NvAdminDevice` with 12-byte `NvAdminIoctlHeader` + 48-byte `NvlEscapeHeader`):
+  - `0x05000003` (`0x50` B = `0x30` + 32B `NVOS21` `RmAlloc21`)
+  - `0x0500000b` (`0x44` B = `0x30` + 20B `RmConfigGet`)
+  - `0x0500000c` (`0x40` B = `0x30` + 16B `NVOS00` `RmFree`)
+  - `0x05000010` (`0xe8` B = `0x30` + 184B `RmVidHeapControl`)
+  - `0x05000018` (`0x68` B = `0x30` + 56B `RmMapMemory`)
+  - `0x0500001b` (`0x60` B = `0x30` + 48B `RmMapMemoryDma`)
+  - `0x0500001c` (`0x50` B = `0x30` + 32B `RmUnmapMemoryDma`)
+  - `0x05000020` (`0x70` B = `0x30` + 64B `RmAllocMemory64`)
+  - `0x05000021` (`0x60` B = `0x30` + 48B `NVOS64` `RmAllocWithRights` — byte-exact match to `nv-rs-abi::RmAlloc`)
+  - `0x05000024` (`0x50` B = `0x30` + 32B `NVOS54` `RmControl` — byte-exact match to `nv-rs-abi::RmControl`)
+  - `0x05000026` (`0x4c` B = `0x30` + 28B `NVOS55` `RmDupObject`)
+  - `0x0500002c` (`0x48` B = `0x30` + 24B `NVOS57` `RmShare`)
+- Verified `DxgkDdiQueryAdapterInfo` (`nvlddmkm.sys` `0x14195f0e0` + `nvcuda64.dll` `0x180494d81`):
+  - `Type = 0` (`KMTQAITYPE_UMDRIVERPRIVATE`): full buffer **`0xCDF8`** (52,728) bytes (compact legacy `0x040D`), header `0x4E564441` / `0x00010004` / `0xCDF8` / `0x4E562A2A` / `1`, returning `+0x1c` adapter/chip ID, `+0x3df8` linked GPU count, and `+0x3e04 + i*4` RM GPU IDs.
+  - `Type = 1` (`DXGKQAITYPE_DRIVERCAPS`): WDDM 3.x caps populated via `0x14195e160`.
+  - `Type = 29` (`0x1d`): 4-byte WDDM DDI version negotiation (`0x3300` for WDDM 3.3).
+
 ## 5. Next REA Targets
 
-- Exact payload layouts for the `18` RM `0x0500_xxxx` escapes (starting with `0x05000003`, `0x0500000c`, `0x05000024`, `0x0500002a`, `0x0500002b`, `0x0500002c`) and key `0x0100_xxxx` adapter/allocation escapes (`0x01000001`).
-- Exact `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) struct size & fields inside `0x14195f0e0` (`DxgkDdiQueryAdapterInfo`).
+- Wire `\Device\NvAdminDevice` `IRP_MJ_CREATE` / `IRP_MJ_CLOSE` / `IRP_MJ_DEVICE_CONTROL(0x08DE0008)` dispatch into `DriverObject->MajorFunction` after `DxgkInitialize` (matching `nvlddmkm.sys`'s hook-and-chain pattern at `0x1461f05bd..0x1461f0a15`).
+- Port `nvdriver`'s `gsp_image.rs` (`gsp_ga10x.bin` ELF/section unpacker) and `GB202` FSP/GSP-RM live boot sequencer (`gsp_transport.rs`, `fsp.rs`).
+- REA `DXGKQAITYPE_DRIVERCAPS` (`Type = 1`) and `DXGKQAITYPE_QUERYSEGMENT4` (`Type = 24`) required for Windows WDDM adapter start on RTX 5090.

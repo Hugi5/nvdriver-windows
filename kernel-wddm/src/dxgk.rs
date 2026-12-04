@@ -3,6 +3,7 @@
 //! Layout and `DxgkInitialize` IOCTL handshake verified via REA (`[A]`) against `621.47`
 //! `nvlddmkm.sys` (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
+use crate::admin::destroy_admin_device;
 use crate::nt::{
     CmResourceList, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag, FileObject,
     IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock, IofCallDriver, KEvent,
@@ -13,12 +14,13 @@ use crate::pci::{extract_bars_from_cm_resource_list, MappedBar0};
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nv_win_abi::wddm::{
-    is_supported_dxgk_interface_version, DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3,
-    DXGKDDI_INTERFACE_VERSION_WDDM3_3, IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2,
+    is_supported_dxgk_interface_version, QueryAdapterInfoType,
+    DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM3_3,
+    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::GpuAdapter;
-use nv_win_core::rmapi::dispatch_escape;
+use nv_win_core::rmapi::{dispatch_escape, fill_umdriver_private, RmServer};
 
 /// Kernel `dxgkrnl!DxgkInitialize` entry function returned by `\Device\DxgKrnl`
 /// internal IOCTL `0x00230047` (or fallback `0x0023003F`).
@@ -34,6 +36,7 @@ pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
     pub bar0_map: MappedBar0,
     pub adapter: GpuAdapter,
+    pub rm_server: RmServer,
 }
 
 /// Subset of WDDM `DXGK_START_INFO` handed to `DxgkDdiStartDevice`.
@@ -352,11 +355,12 @@ unsafe extern "system" fn dxgk_ddi_add_device(
 
     let ctx = raw.cast::<WddmAdapterContext>();
     unsafe {
-        ctx.write(WddmAdapterContext {
-            physical_device_object,
-            bar0_map: MappedBar0::unmapped(),
-            adapter: GpuAdapter::new_added(),
-        });
+        core::ptr::write_bytes(ctx, 0, 1);
+        let c = &mut *ctx;
+        c.physical_device_object = physical_device_object;
+        c.bar0_map = MappedBar0::unmapped();
+        c.adapter = GpuAdapter::new_added();
+        c.rm_server.init_zeroed();
         *miniport_device_context = raw;
     }
     NtStatus::SUCCESS.raw()
@@ -425,7 +429,9 @@ unsafe extern "system" fn dxgk_ddi_dispatch_io_request(
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
 
-unsafe extern "system" fn dxgk_ddi_unload() {}
+unsafe extern "system" fn dxgk_ddi_unload() {
+    unsafe { destroy_admin_device() };
+}
 
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
@@ -434,7 +440,35 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     if miniport_device_context.is_null() || query.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::NOT_SUPPORTED.raw()
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let q = unsafe { &mut *query };
+    match QueryAdapterInfoType::from_raw(q.r#type) {
+        Some(QueryAdapterInfoType::UmDriverPrivate) => {
+            if q.output_data.is_null() || (q.output_data_size as usize) != UMDRIVERPRIVATE_SIZE_621
+            {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(
+                    q.output_data.cast::<u8>(),
+                    q.output_data_size as usize,
+                )
+            };
+            match fill_umdriver_private(ctx.adapter.identity, 1, 0x0100, out) {
+                Ok(()) => NtStatus::SUCCESS.raw(),
+                Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+            }
+        }
+        Some(QueryAdapterInfoType::DdiVersion) => {
+            if q.output_data.is_null() || q.output_data_size < 4 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            // Negotiated WDDM 3.3 DDI version (0x3300) matching 621.47 nvlddmkm.sys (0x14195f175).
+            unsafe { *q.output_data.cast::<u32>() = 0x3300 };
+            NtStatus::SUCCESS.raw()
+        }
+        _ => NtStatus::NOT_SUPPORTED.raw(),
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_escape(
@@ -449,14 +483,14 @@ unsafe extern "system" fn dxgk_ddi_escape(
         return NtStatus::INVALID_PARAMETER.raw();
     }
 
-    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let buf = unsafe {
         core::slice::from_raw_parts_mut(
             esc.private_driver_data.cast::<u8>(),
             esc.private_driver_data_size as usize,
         )
     };
-    match dispatch_escape(ctx.adapter.identity, buf) {
+    match dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf) {
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     }

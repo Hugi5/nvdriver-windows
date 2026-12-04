@@ -2,7 +2,15 @@
 
 Written 2026-12-03 UTC for engineers and agents continuing the Windows port of `nvdriver`.
 
-## 0. Latest Status (2026-12-03 — REA Wave 1 Complete)
+## 0. Latest Status (2026-12-03 — REA Wave 2 Complete)
+
+- **REA Wave 2 (`0x0500_xxxx` RM escapes, `KMTQAITYPE_UMDRIVERPRIVATE`, `\Device\NvAdminDevice`, and `GB202` WPR2 metadata) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `11,264` bytes, SHA-256 `37f5db0b7f06910a1de66ec7f892921ab8842aef5f7af46750b0eceaec26ea62`, `largest_stack: 120`, `simd_instructions: 0`, `10/10` Rust unit/layout tests + `7/7` PE gate self-tests):**
+  - **Decoded core RM `0x0500_xxxx` escapes (`src/common/abi/src/wddm.rs`, `src/nvidia/src/rmapi.rs`):** Verified `0x05000003` (`NVOS21` `RmAlloc21`), `0x0500000c` (`NVOS00` `RmFree`), `0x05000021` (`NVOS64` `RmAllocWithRights`), `0x05000024` (`NVOS54` `RmControl`), `0x05000026` (`NVOS55` `RmDupObject`), and `0x0500002c` (`NVOS57` `RmShare`) in `621.47` `nvcuda64.dll`, and implemented stateful `RmServer` + `dispatch_admin_ioctl` (`0x08DE0008`).
+  - **Verified & wired `DxgkDdiQueryAdapterInfo` (`kernel-wddm/src/dxgk.rs`, `src/nvidia/src/rmapi.rs`):** Added `Type = 0` (`KMTQAITYPE_UMDRIVERPRIVATE`, `0xCDF8` bytes, `+0x1c`/`+0x3df8`/`+0x3e04` verified from `nvcuda64.dll` `0x180494d81`) and `Type = 29` (`DdiVersion` `0x3300`).
+  - **Added `\Device\NvAdminDevice` lifecycle (`kernel-wddm/src/admin.rs`):** Creates/deletes `\Device\NvAdminDevice` (`DeviceType = 0x90DE`) and `\DosDevices\NvAdminDevice` symlink cleanly on unload.
+  - **Ported `GB202` WPR2 metadata & heap sizing (`src/nvidia/src/gpu/gsp_boot.rs`):** Exact 256-byte `GspFwWprMeta`, `init_wpr_meta_gh100` (`_nv041391rm`), and `calculate_wpr_heap_size` (`_nv041332rm`, verified 99 MiB for 32 GiB RTX 5090).
+
+### Previous Milestone (2026-12-03 — REA Wave 1, `27669c4`)
 
 - **REA Wave 1 (`621.47` `nvlddmkm.sys` + `nvcuda64.dll` deep KMD/UMD contract recovery) + R620 GSP-RM (`GB202`) framing port complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `7,168` bytes, SHA-256 `4470eef1a4b548a1dc8003ae10b61116332868c63d148ed4a9ee5d6bbc37fa9a`, `largest_stack: 120`, `simd_instructions: 0`, `10/10` Rust unit/layout tests + `7/7` PE gate self-tests):**
   - **Exact `displib!DxgkInitialize` & WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`kernel-wddm/src/dxgk.rs`, `src/common/abi/src/wddm.rs`):**

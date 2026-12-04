@@ -3,6 +3,7 @@
 //! Windows counterpart to `nvdriver/kernel-open/`, with zero C/C++ driver code.
 #![no_std]
 
+pub mod admin;
 pub mod dxgk;
 pub mod firmware;
 mod intrinsics;

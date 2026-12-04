@@ -174,7 +174,27 @@ unsafe extern "system" {
     ) -> *mut Irp;
 
     pub fn IofCallDriver(device_object: *mut DeviceObject, irp: *mut Irp) -> NtStatusRaw;
+    pub fn IofCompleteRequest(irp: *mut Irp, priority_boost: i8);
     pub fn ObfDereferenceObject(object: Pvoid);
+
+    pub fn IoCreateDevice(
+        driver_object: *mut DriverObject,
+        device_extension_size: u32,
+        device_name: *const UnicodeString,
+        device_type: u32,
+        device_characteristics: u32,
+        exclusive: u8,
+        device_object: *mut *mut DeviceObject,
+    ) -> NtStatusRaw;
+
+    pub fn IoDeleteDevice(device_object: *mut DeviceObject);
+
+    pub fn IoCreateSymbolicLink(
+        symbolic_link_name: *const UnicodeString,
+        device_name: *const UnicodeString,
+    ) -> NtStatusRaw;
+
+    pub fn IoDeleteSymbolicLink(symbolic_link_name: *const UnicodeString) -> NtStatusRaw;
 
     pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
     pub fn KeWaitForSingleObject(
