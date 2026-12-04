@@ -4,7 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-03 — REA Wave 5 Complete)
+## 0. Latest Status (2026-12-03 — REA Wave 6 Complete)
+
+- **REA Wave 6 (Core CUDA/NVML RM Controls, Full Maxwell–Rubin PCI Admission & R580 vs R620 Cross-Branch Audit) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `23,552` bytes, SHA-256 `69c6eb1612c606b1880eb51a8864cb2ac5be9220fa76fe8b780000f8798b8153`, `largest_stack: 144`, `simd_instructions: 0`, `18/18` Rust tests + `7/7` PE gate self-tests):**
+  - **Core RM controls with `nvdriver` unlocks (`src/nvidia/src/rmapi/controls.rs`, `src/nvidia/src/rmapi/mod.rs`):** Ported `NV0000_CTRL_SYSTEM_*` / `NV0000_CTRL_GPU_*`, `NV0080_CTRL_*`, `NV2080_CTRL_GPU_*`, `NV2080_CTRL_FB_*`, `NV2080_CTRL_MC_*`, `NV2080_CTRL_BUS_*`, `NV2080_CTRL_FIFO_*`, `NV2080_CTRL_GR_*`, `NV2080_CTRL_THERMAL_*`, and `NV2080_CTRL_GSP_*`, wired into `0x0500002b` (`RM_CONTROL_INLINE`). Preserves Resizable BAR, unlocked PCIe/BAR1 P2P, unlimited NVENC sessions (`0xFFFF`), unprivileged profiling, and bare-metal virtualization reporting; unit-tested for both `GB202` (RTX 5090) and `GV100` (Tesla V100).
+  - **Multi-gen PCI admission (`src/nvidia/src/hardware.rs`):** Expanded static PCI table across Maxwell 1/2, Pascal, Volta, Turing, Ampere, Ada, Hopper, Blackwell 1/2, Rubin, and unlocked CMP mining cards (`CMP 100-100/210`, `CMP 170HX`, `CMP 90HX/70HX/50HX/40HX/30HX`, `P102-100`).
+  - **R580 vs R620 cross-branch REA audit (`analysis/closed-driver-582/r580-vs-r620-diff.md`, `[A]`):** Diffed `582.78`/`582.99` vs `621.14`/`621.47` (`nvlddmkm.sys` + `nvcuda64.dll`), confirming byte-identical WDDM 3.3 `0x11007`/`0x608` `DriverEntry`, `displib!DxgkInitialize`, `NvlEscapeHeader`, and `NvAdminDevice` `0x08DE0008`, while documenting the `UMDRIVERPRIVATE` size jump (`0x24a`/`0xC115` in R580 -> `0x24a`/`0xCDF8` in R620).
+
+### Previous Milestone (2026-12-03 — REA Wave 5, `e9151af`)
 
 - **REA Wave 5 (Complete `621.47` RM `0x0500_xxxx` & KMD `0x01000001` Escape Surface) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `16,384` bytes, SHA-256 `cf378301f988639499d33d7ce9603d4a1d9fcdc424480fee1c72c59b3cd63add`, `largest_stack: 144`, `simd_instructions: 0`, `17/17` Rust tests + `7/7` PE gate self-tests):**
   - **Complete REA documentation (`analysis/closed-driver-621/rm-escapes-0500.md`, `[A]`):** Verified exact buffer sizes, payload offsets, and transports for all 18 RM `0x0500_xxxx` escapes plus `0x01000001` (`KMD_ADAPTER_INFO`, `0xc0` B) directly in `621.47` `nvcuda64.dll` (`0x180285755..0x1802862f3`, `0x1804125a0..0x180414b80`). Discovered the critical `NvlEscapeHeader+0x2c` (`escape_result >= 1`) completion contract checked by `nvcuda64.dll` after `D3DKMTEscape`.

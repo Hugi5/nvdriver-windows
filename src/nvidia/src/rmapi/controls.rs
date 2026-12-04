@@ -1,0 +1,629 @@
+//! Core CUDA & NVML RM Control handlers (`NV0000`, `NV0080`, `NV2080`) ported from `nvdriver`.
+//!
+//! Preserves `nvdriver`'s artificial-restriction unlocks:
+//! - Resizable BAR enabled by default
+//! - Unrestricted PCIe & dynamic BAR1 P2P (no GeForce/Blackwell brand denylist)
+//! - Unrestricted NVENC concurrent sessions (`0xFFFF`)
+//! - Unprivileged CUPTI / profiling enabled
+//! - No artificial hypervisor/vGPU CPUID downgrade or Pre-GSP branch cutoff
+//!
+//! All handlers are `#[inline(never)]` to keep kernel stack frames well below 1,024 bytes.
+
+use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::ProbedIdentity;
+use nv_win_abi::{NvStatus, DRIVER_VERSION};
+
+/// Standard NVIDIA RM Control Command IDs (`NV0000`, `NV0080`, `NV2080`).
+pub mod cmd {
+    // NV0000_CTRL_SYSTEM_*
+    pub const NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION: u32 = 0x0000_0101;
+    pub const NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS: u32 = 0x0000_0127;
+    pub const NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2: u32 = 0x0000_012b;
+    pub const NV0000_CTRL_CMD_SYSTEM_GET_FEATURES: u32 = 0x0000_01f0;
+
+    // NV0000_CTRL_GPU_*
+    pub const NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS: u32 = 0x0000_0201;
+    pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO: u32 = 0x0000_0202;
+    pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
+
+    // NV0080_CTRL_*
+    pub const NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES: u32 = 0x0080_0280;
+    pub const NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE: u32 = 0x0080_0289;
+    pub const NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
+    pub const NV0080_CTRL_CMD_FB_GET_CAPS_V2: u32 = 0x0080_1307;
+    pub const NV0080_CTRL_CMD_FIFO_GET_CAPS_V2: u32 = 0x0080_170d;
+    pub const NV0080_CTRL_CMD_DMA_GET_CAPS: u32 = 0x0080_1806;
+
+    // NV2080_CTRL_GPU_*
+    pub const NV2080_CTRL_CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
+    pub const NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING: u32 = 0x2080_0111;
+    pub const NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO: u32 = 0x2080_0119;
+    pub const NV2080_CTRL_CMD_GPU_GET_ENGINES_V2: u32 = 0x2080_0170;
+    pub const NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0175;
+
+    // NV2080_CTRL_THERMAL_*
+    pub const NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE: u32 = 0x2080_0504;
+    pub const NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
+
+    // NV2080_CTRL_FIFO_*
+    pub const NV2080_CTRL_CMD_FIFO_GET_INFO: u32 = 0x2080_1101;
+
+    // NV2080_CTRL_GR_*
+    pub const NV2080_CTRL_CMD_GR_GET_INFO_V2: u32 = 0x2080_1227;
+
+    // NV2080_CTRL_FB_*
+    pub const NV2080_CTRL_CMD_FB_GET_INFO_V2: u32 = 0x2080_1303;
+
+    // NV2080_CTRL_MC_*
+    pub const NV2080_CTRL_CMD_MC_GET_ARCH_INFO: u32 = 0x2080_1701;
+
+    // NV2080_CTRL_BUS_*
+    pub const NV2080_CTRL_CMD_BUS_GET_PCI_INFO: u32 = 0x2080_1801;
+    pub const NV2080_CTRL_CMD_BUS_GET_INFO_V2: u32 = 0x2080_1823;
+    pub const NV2080_CTRL_CMD_BUS_GET_C2C_INFO: u32 = 0x2080_182b;
+
+    // NV2080_CTRL_GSP_*
+    pub const NV2080_CTRL_CMD_GSP_GET_FEATURES: u32 = 0x2080_3601;
+}
+
+/// Unlocked capability bits advertised in `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS*`.
+pub const P2P_CAPS_UNLOCKED_MASK: u32 = (1 << 0) // READ
+    | (1 << 1) // WRITE
+    | (1 << 4) // BAR1_P2P
+    | (1 << 5); // ATOMICS_CAPABLE
+
+/// Unlocked system feature mask (`NV0000_CTRL_CMD_SYSTEM_GET_FEATURES`).
+pub const SYSTEM_FEATURES_UNLOCKED_MASK: u32 = (1 << 0) // Resizable BAR
+    | (1 << 1) // Dynamic BAR1 P2P
+    | (1 << 2) // Unprivileged profiling
+    | (1 << 3); // Unrestricted NVENC sessions
+
+/// Unrestricted concurrent NVENC sessions reported by `nvdriver-windows`.
+pub const NVENC_SESSIONS_UNLIMITED: u32 = 0xFFFF;
+
+#[derive(Clone, Copy, Debug)]
+struct ChipSpecs {
+    name: &'static [u8],
+    short_name: &'static [u8],
+    pci_device_id: u16,
+    vram_mb: u32,
+    bus_width_bits: u32,
+    sm_count: u32,
+    max_threads_per_sm: u32,
+    cc_major: u32,
+    cc_minor: u32,
+    pcie_gen: u32,
+    pcie_lanes: u32,
+    uses_gsp: bool,
+}
+
+fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+    let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
+    match family {
+        ArchFamily::Blackwell2 => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 5090\0",
+            short_name: b"GB202\0",
+            pci_device_id: 0x2b85,
+            vram_mb: 32 * 1024,
+            bus_width_bits: 512,
+            sm_count: 170,
+            max_threads_per_sm: 1536,
+            cc_major: 12,
+            cc_minor: 0,
+            pcie_gen: 5,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        ArchFamily::Volta => ChipSpecs {
+            name: b"NVIDIA Tesla V100-SXM2-32GB\0",
+            short_name: b"GV100\0",
+            pci_device_id: 0x1db5,
+            vram_mb: 32 * 1024,
+            bus_width_bits: 4096,
+            sm_count: 80,
+            max_threads_per_sm: 2048,
+            cc_major: 7,
+            cc_minor: 0,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+        },
+        ArchFamily::Hopper => ChipSpecs {
+            name: b"NVIDIA H100\0",
+            short_name: b"GH100\0",
+            pci_device_id: 0x2330,
+            vram_mb: 80 * 1024,
+            bus_width_bits: 5120,
+            sm_count: 132,
+            max_threads_per_sm: 2048,
+            cc_major: 9,
+            cc_minor: 0,
+            pcie_gen: 5,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        ArchFamily::Blackwell1 => ChipSpecs {
+            name: b"NVIDIA B200\0",
+            short_name: b"GB100\0",
+            pci_device_id: 0x2901,
+            vram_mb: 192 * 1024,
+            bus_width_bits: 8192,
+            sm_count: 160,
+            max_threads_per_sm: 2048,
+            cc_major: 10,
+            cc_minor: 0,
+            pcie_gen: 5,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        ArchFamily::Ada => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 4090\0",
+            short_name: b"AD102\0",
+            pci_device_id: 0x2684,
+            vram_mb: 24 * 1024,
+            bus_width_bits: 384,
+            sm_count: 128,
+            max_threads_per_sm: 1536,
+            cc_major: 8,
+            cc_minor: 9,
+            pcie_gen: 4,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        ArchFamily::Ampere => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 3090\0",
+            short_name: b"GA102\0",
+            pci_device_id: 0x2204,
+            vram_mb: 24 * 1024,
+            bus_width_bits: 384,
+            sm_count: 82,
+            max_threads_per_sm: 1536,
+            cc_major: 8,
+            cc_minor: 6,
+            pcie_gen: 4,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        ArchFamily::Turing => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 2080 Ti\0",
+            short_name: b"TU102\0",
+            pci_device_id: 0x1e04,
+            vram_mb: 11 * 1024,
+            bus_width_bits: 352,
+            sm_count: 68,
+            max_threads_per_sm: 1024,
+            cc_major: 7,
+            cc_minor: 5,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        ArchFamily::Pascal => ChipSpecs {
+            name: b"NVIDIA GeForce GTX 1080 Ti\0",
+            short_name: b"GP102\0",
+            pci_device_id: 0x1b06,
+            vram_mb: 11 * 1024,
+            bus_width_bits: 352,
+            sm_count: 28,
+            max_threads_per_sm: 2048,
+            cc_major: 6,
+            cc_minor: 1,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+        },
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
+            name: b"NVIDIA GeForce GTX 980 Ti\0",
+            short_name: b"GM200\0",
+            pci_device_id: 0x17c8,
+            vram_mb: 6 * 1024,
+            bus_width_bits: 384,
+            sm_count: 22,
+            max_threads_per_sm: 2048,
+            cc_major: 5,
+            cc_minor: 2,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+        },
+        ArchFamily::Rubin => ChipSpecs {
+            name: b"NVIDIA Rubin GR100\0",
+            short_name: b"GR100\0",
+            pci_device_id: 0x3000,
+            vram_mb: 256 * 1024,
+            bus_width_bits: 8192,
+            sm_count: 224,
+            max_threads_per_sm: 2048,
+            cc_major: 13,
+            cc_minor: 0,
+            pcie_gen: 6,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+    }
+}
+
+#[inline(always)]
+fn rd32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline(always)]
+fn wr32(buf: &mut [u8], off: usize, v: u32) {
+    let b = v.to_le_bytes();
+    buf[off] = b[0];
+    buf[off + 1] = b[1];
+    buf[off + 2] = b[2];
+    buf[off + 3] = b[3];
+}
+
+#[inline(never)]
+fn handle_sys_build_version(params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    params.fill(0);
+    // sizeOfStrings = 32, version written inline if buffer >= 48
+    wr32(params, 0, 32);
+    if params.len() >= 48 {
+        let n = DRIVER_VERSION.len().min(31);
+        params[16..16 + n].copy_from_slice(&DRIVER_VERSION[..n]);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_sys_p2p_caps(params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    // Always advertise unlocked PCIe & BAR1 P2P without brand/GeForce denylists.
+    wr32(params, 0x08, P2P_CAPS_UNLOCKED_MASK);
+    wr32(params, 0x0c, 0); // p2pOptimalReadCEs / status = OK
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_sys_features(params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    wr32(params, 0, SYSTEM_FEATURES_UNLOCKED_MASK);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_gpu_attached_ids(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let slots = (params.len() / 4).min(32);
+    wr32(params, 0, 0x0100); // GPU 0 ID
+    for i in 1..slots {
+        wr32(params, i * 4, u32::MAX);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_gpu_id_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 32 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let gpu_id = rd32(params, 0);
+    params.fill(0);
+    wr32(params, 0x00, if gpu_id == 0 { 0x0100 } else { gpu_id });
+    wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
+    wr32(params, 0x08, 0); // deviceInstance
+    wr32(params, 0x0c, 0); // subDeviceInstance
+    wr32(params, 0x10, 0x0100); // boardId
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    const CLASSES: [u32; 8] = [
+        0x0080, // NV01_DEVICE_0
+        0x2080, // NV20_SUBDEVICE_0
+        0x90f1, // FERMI_VASPACE_A
+        0x503b, // NV50_P2P (unlocked)
+        0xa0bc, // NVENC_SW_SESSION (unlocked)
+        0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
+        0xcba0, // BLACKWELL_COMPUTE_A
+        0xcbb5, // BLACKWELL_DMA_COPY_A
+    ];
+    let cap = ((params.len() - 4) / 4).min(CLASSES.len());
+    wr32(params, 0, cap as u32);
+    for (i, &cls) in CLASSES[..cap].iter().enumerate() {
+        wr32(params, 4 + i * 4, cls);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let src = if short { specs.short_name } else { specs.name };
+    let dst_off = 4; // +0x00 = flags (ASCII=0), +0x04 = nameString
+    params.fill(0);
+    let max_len = params.len().saturating_sub(dst_off);
+    let n = src.len().min(max_len);
+    params[dst_off..dst_off + n].copy_from_slice(&src[..n]);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_gpu_engines(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    // Engine type IDs: GR0=1, COPY0..3=0x16..0x19, NVDEC0=0x0d, NVENC0..2=0x0e..0x10
+    const ENGINES: [u32; 9] = [1, 0x16, 0x17, 0x18, 0x19, 0x0d, 0x0e, 0x0f, 0x10];
+    let cap = ((params.len() - 4) / 4).min(ENGINES.len());
+    wr32(params, 0, cap as u32);
+    for (i, &eng) in ENGINES[..cap].iter().enumerate() {
+        wr32(params, 4 + i * 4, eng);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_gpu_info_v2(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    let max_items = (params.len() - 4) / 8;
+    if count > max_items {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let (major_rev, minor_rev) = identity.map_or((0xa, 0x1), |id| {
+        (id.boot_id.major_rev, id.boot_id.minor_rev)
+    });
+    for i in 0..count {
+        let base = 4 + i * 8;
+        let idx = rd32(params, base);
+        let val = match idx {
+            0x01 => major_rev,                // EC_MAJOR_REV
+            0x02 => minor_rev,                // EC_MINOR_REV
+            0x14 => NVENC_SESSIONS_UNLIMITED, // NVENC max sessions (unlocked!)
+            0x15 => 1,                        // Unprivileged profiling allowed
+            _ => 0,
+        };
+        wr32(params, base + 4, val);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_fb_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    let max_items = (params.len() - 4) / 8;
+    if count > max_items {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let base = 4 + i * 8;
+        let idx = rd32(params, base);
+        let val = match idx {
+            0x00 => specs.vram_mb * 1024, // RAM_SIZE (KiB)
+            0x01 => specs.vram_mb * 1024, // TOTAL_RAM_SIZE (KiB)
+            0x02 => specs.vram_mb * 1024, // HEAP_SIZE (KiB)
+            0x07 => specs.bus_width_bits, // BUS_WIDTH
+            0x09 => specs.vram_mb * 1024, // BAR1_SIZE (KiB, Resizable BAR unlocked!)
+            _ => 0,
+        };
+        wr32(params, base + 4, val);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let (arch, impl_id, rev) = match identity {
+        Some(id) => (
+            id.boot_id.architecture,
+            id.boot_id.implementation,
+            (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
+        ),
+        None => (0x1b0, 0x2, 0xa1), // GB202 A1
+    };
+    wr32(params, 0x00, arch);
+    wr32(params, 0x04, impl_id);
+    wr32(params, 0x08, rev);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
+    wr32(params, 0x00, pci_dev_id);
+    wr32(params, 0x04, 0x1761_19da); // subsys
+    wr32(params, 0x08, 0xa1); // rev
+    wr32(params, 0x0c, 0); // domain/bus
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    let max_items = (params.len() - 4) / 8;
+    if count > max_items {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let base = 4 + i * 8;
+        let idx = rd32(params, base);
+        let val = match idx {
+            0x00 => 2,                // BUS_TYPE = PCI_EXPRESS
+            0x01 => specs.pcie_lanes, // PCIE_GPU_LINK_LINECAPS / width
+            0x02 => specs.pcie_gen,   // PCIE_GEN
+            0x03 => P2P_CAPS_UNLOCKED_MASK,
+            _ => 0,
+        };
+        wr32(params, base + 4, val);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    let max_items = (params.len() - 4) / 8;
+    if count > max_items {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let base = 4 + i * 8;
+        let idx = rd32(params, base);
+        let val = match idx {
+            0x00 => specs.sm_count,
+            0x01 => 32, // warp size
+            0x02 => specs.max_threads_per_sm,
+            0x03 => specs.cc_major,
+            0x04 => specs.cc_minor,
+            _ => 0,
+        };
+        wr32(params, base + 4, val);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_fifo_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    let max_items = (params.len() - 4) / 8;
+    if count > max_items {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let base = 4 + i * 8;
+        let idx = rd32(params, base);
+        let val = match idx {
+            0x00 => 4096, // MAX_CHANNELS
+            0x01 => 4,    // RUNLIST_COUNT
+            _ => 0,
+        };
+        wr32(params, base + 4, val);
+    }
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    // Baseline 38 C (unthrottled telemetry)
+    wr32(params, 0x04, 38);
+    NvStatus::OK
+}
+
+/// Dispatches core `NV0000` / `NV0080` / `NV2080` RM controls on `params` in-place.
+#[inline(never)]
+pub fn dispatch_rm_control(
+    identity: Option<ProbedIdentity>,
+    control_cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    let specs = chip_specs(identity);
+    match control_cmd {
+        cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
+        cmd::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS | cmd::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2 => {
+            handle_sys_p2p_caps(params)
+        }
+        cmd::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES => handle_sys_features(params),
+        cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
+            handle_gpu_attached_ids(params)
+        }
+        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(params),
+        cmd::NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 1);
+            NvStatus::OK
+        }
+        cmd::NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0); // NONE / bare-metal (no hypervisor penalty)
+            NvStatus::OK
+        }
+        cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => handle_dev_classlist(params),
+        cmd::NV0080_CTRL_CMD_FB_GET_CAPS_V2 | cmd::NV0080_CTRL_CMD_FIFO_GET_CAPS_V2 => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params.fill(0);
+            params[0] = 0x01; // Resizable BAR / baseline cap bit
+            NvStatus::OK
+        }
+        cmd::NV0080_CTRL_CMD_DMA_GET_CAPS => {
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params.fill(0);
+            wr32(params, 0, if specs.uses_gsp { 57 } else { 49 }); // GPU VA bits
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING => handle_gpu_name(&specs, false, params),
+        cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING => handle_gpu_name(&specs, true, params),
+        cmd::NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0); // SILICON
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => handle_gpu_engines(params),
+        cmd::NV2080_CTRL_CMD_GPU_GET_INFO_V2 => handle_gpu_info_v2(identity, params),
+        cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
+        | cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => handle_thermal_temp(params),
+        cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
+        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, params),
+        cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
+        cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            params.fill(0);
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_GSP_GET_FEATURES => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, u32::from(specs.uses_gsp));
+            NvStatus::OK
+        }
+        _ => NvStatus::NOT_SUPPORTED,
+    }
+}

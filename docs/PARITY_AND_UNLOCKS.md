@@ -36,11 +36,12 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 | Subsystem | Status | Evidence | Notes |
 |---|---|---|---|
 | Repo layout & clean-room policy | **Done** | `[V]` | 1:1 mirror of `nvdriver` layout |
-| PE32+ `.sys` build & kernel hygiene gate | **Done** | `[V]` | `tools/validate_all.ps1` + `tools/check_kernel_module.py` (`largest_stack: 120`, `simd_instructions: 0`) |
-| `nv-win-abi` wire/WDDM/Escape codecs | **Wave 3** | `[A][V]` | Exact `0x608` B WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`0x11007`), `0x30` B `NvlEscapeHeader`, `12` B `NvAdminIoctlHeader`, `NVOS00/21/54/55/57/64` |
-| `nv-win-core` chip identity & R620 GSP-RM (`GB202`) | **Wave 3** | `[A][V]` | `PMC_BOOT_0/42`, `gsp_rpc`, `gsp_boot` WPR2 meta, `gsp_image` ELF64 (verified against external `621.47` `gsp_ga10x.bin`), `fsp` CoT booter |
-| `kernel-wddm` WDDM miniport + `\Device\NvAdminDevice` | **Wave 3** | `[A][V]` | Pure `#![no_std]` Rust `.sys`, exact `displib!DxgkInitialize`, `MajorFunction` hook-and-chain, `QueryAdapterInfo` (`Type 0/1/24/29`) |
-| Remaining `D3DKMTEscape` & WDDM DDI slots | **Planned (Waves 4–7)** | `[A]` | 57 escape opcodes cataloged; coherent DMA + GSP transport ring + remaining WDDM DDIs next |
+| PE32+ `.sys` build & kernel hygiene gate | **Done** | `[V]` | `tools/validate_all.ps1` + `tools/check_kernel_module.py` (`largest_stack: 144`, `simd_instructions: 0`) |
+| `nv-win-abi` wire/WDDM/Escape codecs | **Wave 6** | `[A][V]` | Exact `0x608` B WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`0x11007`), `0x30` B `NvlEscapeHeader` (`+0x2c` status), `12` B `NvAdminIoctlHeader`, all 18 RM `0x0500_xxxx` + `0x01000001` codecs |
+| `nv-win-core` chip identity, PCI admission & R620 GSP-RM (`GB202`) | **Wave 6** | `[A][V]` | Maxwell–Rubin + CMP PCI table, `gsp_rpc`, `gsp_boot` WPR2 + Radix3, `gsp_image` ELF64, `fsp` CoT booter, `gsp_transport` offline `GB202` fake-GSP boot (`[V]`) |
+| `nv-win-core` RM server & core `NV0000`/`NV0080`/`NV2080` controls | **Wave 6** | `[A][V]` | All 18 RM escapes + core CUDA/NVML controls with ReBAR, unlocked P2P, unlimited NVENC, unpriv profiling (`GB202` & `GV100` `[V]`) |
+| `kernel-wddm` WDDM miniport + DMA + `\Device\NvAdminDevice` | **Wave 6** | `[A][V]` | Pure `#![no_std]` Rust `.sys`, exact `displib!DxgkInitialize`, coherent DMA (`dma.rs`), `MajorFunction` hook-and-chain, `QueryAdapterInfo` (`Type 0/1/24/29`) |
+| WDDM Device/Alloc/Context/Paging/Submit DDI slots | **Next (Wave 7)** | `[A]` | REA exact `DRIVER_INITIALIZATION_DATA` offsets & wire clean-room WDDM state machines |
 
 ---
 

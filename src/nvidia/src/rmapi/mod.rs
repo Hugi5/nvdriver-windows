@@ -1,6 +1,8 @@
 //! Clean-room RM server, `NvlEscapeHeader` dispatcher, `\\.\NvAdminDevice` unwrap,
-//! and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
-//! Mirrors `nvdriver/src/nvidia/src/rmapi.rs` with zero unsafe code.
+//! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
+//! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
+
+pub mod controls;
 
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{
@@ -485,7 +487,11 @@ impl RmServer {
     }
 
     #[inline(never)]
-    fn handle_control_inline(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+    fn handle_control_inline(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if payload.len() < RmControlInlineHeader::SIZE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -502,7 +508,8 @@ impl RmServer {
         } else if !self.has_object(hdr.h_client, hdr.h_object) {
             NvStatus::OBJECT_NOT_FOUND.0
         } else {
-            NvStatus::NOT_SUPPORTED.0
+            let inline_params = &mut payload[RmControlInlineHeader::SIZE..need];
+            controls::dispatch_rm_control(identity, hdr.cmd, inline_params).0
         };
         hdr.encode(&mut payload[..RmControlInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -605,7 +612,7 @@ impl RmServer {
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             }
             esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(payload)?,
-            esc_id::RM_CONTROL_INLINE => self.handle_control_inline(payload)?,
+            esc_id::RM_CONTROL_INLINE => self.handle_control_inline(identity, payload)?,
             esc_id::RM_SHARE => self.handle_share(payload)?,
             _ => {
                 return match hdr.category() {
@@ -1176,5 +1183,178 @@ mod tests {
             RmShare::decode(&share_buf[0x30..0x48]).unwrap().status,
             NvStatus::OK.0
         );
+    }
+
+    #[test]
+    fn wave6_rm_controls_for_gb202_and_gv100_preserve_unlocks() {
+        use controls::{
+            cmd, NVENC_SESSIONS_UNLIMITED, P2P_CAPS_UNLOCKED_MASK, SYSTEM_FEATURES_UNLOCKED_MASK,
+        };
+
+        let mut srv = RmServer::new();
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: BootId::decode(0, gb202_boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
+        let gv100 = ProbedIdentity {
+            boot0: gv100_boot0,
+            boot42: 0,
+            boot_id: BootId::decode(gv100_boot0, 0),
+            arch_family: ArchFamily::Volta,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: None,
+        };
+
+        // Allocate client via 0x0500002a RM_ALLOC_INLINE
+        let mut root = [0u8; 0x4c];
+        make_nvl_hdr(esc_id::RM_ALLOC_INLINE, 0x4c)
+            .encode(&mut root[..0x30])
+            .unwrap();
+        RmAllocInlineHeader {
+            h_root: 0,
+            h_parent: 0,
+            h_new: 0,
+            class: rm_class::NV01_ROOT_CLIENT,
+            params_size: 4,
+            status: 0,
+        }
+        .encode(&mut root[0x30..0x48])
+        .unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut root).unwrap();
+        let h_client = u32::from_le_bytes(root[0x48..0x4c].try_into().unwrap());
+
+        let run_ctrl = |srv: &mut RmServer, id: ProbedIdentity, c: u32, params: &mut [u8]| {
+            let total = 0x30 + RmControlInlineHeader::SIZE + params.len();
+            let mut pkt = vec![0u8; total];
+            make_nvl_hdr(esc_id::RM_CONTROL_INLINE, total as u32)
+                .encode(&mut pkt[..0x30])
+                .unwrap();
+            RmControlInlineHeader {
+                h_client,
+                h_object: h_client,
+                cmd: c,
+                params_size: params.len() as u32,
+                status: 0,
+            }
+            .encode(&mut pkt[0x30..0x44])
+            .unwrap();
+            pkt[0x44..total].copy_from_slice(params);
+            srv.dispatch_nvl_escape(Some(id), &mut pkt).unwrap();
+            let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
+            assert_eq!(rsp.status, NvStatus::OK.0);
+            params.copy_from_slice(&pkt[0x44..total]);
+        };
+
+        // 1. Unlocked P2P + system features
+        let mut p2p = [0u8; 16];
+        run_ctrl(
+            &mut srv,
+            gb202,
+            cmd::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2,
+            &mut p2p,
+        );
+        assert_eq!(
+            u32::from_le_bytes(p2p[8..12].try_into().unwrap()),
+            P2P_CAPS_UNLOCKED_MASK
+        );
+
+        let mut feat = [0u8; 4];
+        run_ctrl(
+            &mut srv,
+            gb202,
+            cmd::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,
+            &mut feat,
+        );
+        assert_eq!(u32::from_le_bytes(feat), SYSTEM_FEATURES_UNLOCKED_MASK);
+
+        // 2. GB202 (RTX 5090): Arch, GR (170 SMs, CC 12.0), FB (32 GiB + ReBAR), GPU_INFO (unlimited NVENC + unpriv profiling), GSP=1
+        let mut arch = [0u8; 12];
+        run_ctrl(
+            &mut srv,
+            gb202,
+            cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO,
+            &mut arch,
+        );
+        assert_eq!(u32::from_le_bytes(arch[0..4].try_into().unwrap()), 0x1b0);
+        assert_eq!(u32::from_le_bytes(arch[4..8].try_into().unwrap()), 0x2);
+
+        let mut gr = [0u8; 4 + 3 * 8];
+        gr[0..4].copy_from_slice(&3u32.to_le_bytes());
+        gr[4..8].copy_from_slice(&0u32.to_le_bytes()); // SM count
+        gr[12..16].copy_from_slice(&3u32.to_le_bytes()); // CC major
+        gr[20..24].copy_from_slice(&4u32.to_le_bytes()); // CC minor
+        run_ctrl(
+            &mut srv,
+            gb202,
+            cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2,
+            &mut gr,
+        );
+        assert_eq!(u32::from_le_bytes(gr[8..12].try_into().unwrap()), 170);
+        assert_eq!(u32::from_le_bytes(gr[16..20].try_into().unwrap()), 12);
+        assert_eq!(u32::from_le_bytes(gr[24..28].try_into().unwrap()), 0);
+
+        let mut gpu_info = [0u8; 4 + 2 * 8];
+        gpu_info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        gpu_info[4..8].copy_from_slice(&0x14u32.to_le_bytes()); // NVENC sessions
+        gpu_info[12..16].copy_from_slice(&0x15u32.to_le_bytes()); // unpriv profiling
+        run_ctrl(
+            &mut srv,
+            gb202,
+            cmd::NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+            &mut gpu_info,
+        );
+        assert_eq!(
+            u32::from_le_bytes(gpu_info[8..12].try_into().unwrap()),
+            NVENC_SESSIONS_UNLIMITED
+        );
+        assert_eq!(u32::from_le_bytes(gpu_info[16..20].try_into().unwrap()), 1);
+
+        let mut gsp_gb202 = [0u8; 4];
+        run_ctrl(
+            &mut srv,
+            gb202,
+            cmd::NV2080_CTRL_CMD_GSP_GET_FEATURES,
+            &mut gsp_gb202,
+        );
+        assert_eq!(u32::from_le_bytes(gsp_gb202), 1);
+
+        // 3. GV100 (Tesla V100): Pre-GSP=0, 80 SMs, CC 7.0, 4096-bit HBM2 bus, thermal 38 C
+        let mut gsp_gv100 = [0u8; 4];
+        run_ctrl(
+            &mut srv,
+            gv100,
+            cmd::NV2080_CTRL_CMD_GSP_GET_FEATURES,
+            &mut gsp_gv100,
+        );
+        assert_eq!(u32::from_le_bytes(gsp_gv100), 0);
+
+        let mut fb_gv100 = [0u8; 4 + 8];
+        fb_gv100[0..4].copy_from_slice(&1u32.to_le_bytes());
+        fb_gv100[4..8].copy_from_slice(&0x07u32.to_le_bytes()); // bus width
+        run_ctrl(
+            &mut srv,
+            gv100,
+            cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2,
+            &mut fb_gv100,
+        );
+        assert_eq!(
+            u32::from_le_bytes(fb_gv100[8..12].try_into().unwrap()),
+            4096
+        );
+
+        let mut therm = [0u8; 8];
+        run_ctrl(
+            &mut srv,
+            gv100,
+            cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE,
+            &mut therm,
+        );
+        assert_eq!(u32::from_le_bytes(therm[4..8].try_into().unwrap()), 38);
     }
 }
