@@ -42,6 +42,10 @@ const PUBLIC_KEY_BYTES: usize = 97;
 const SIGNATURE_BYTES: usize = 96;
 
 pub const FMC_ARGS_BYTES: usize = 88;
+/// R620 (`621.01`) `GSP_FMC_BOOT_PARAMS` size (`0x100` bytes with `"FMC "` header).
+pub const FMC_ARGS_R620_BYTES: usize = 256;
+/// R620 `GSP_FMC_BOOT_PARAMS` magic (`"FMC "` little-endian, verified in `621.01` `0x14095855b`).
+pub const FMC_ARGS_R620_MAGIC: u32 = 0x2043_4d46;
 const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
 pub const FRTS_BYTES: u32 = 0x10_0000;
 const FB_END_RESERVE: u64 = 0x22_0000;
@@ -161,8 +165,15 @@ pub fn write_cot_packet(
     let p = &mut pkt[8..COT_PACKET_BYTES];
     p[0..4].copy_from_slice(&(COT_VERSION | ((COT_BYTES as u32) << 16)).to_le_bytes());
     p[4..12].copy_from_slice(&fmc_dma.to_le_bytes());
-    p[24..32].copy_from_slice(&frts_from_fb_end.to_le_bytes());
-    p[32..36].copy_from_slice(&FRTS_BYTES.to_le_bytes());
+    // GB202 (`621.01` `0x140bb452b..0x140bb4619` `kfspCreateAndPopulateCotPayload_GB202`):
+    // - `+0x0c` (`u64`): `frtsSysmemOffset` (0 when FRTS resides in vidmem)
+    // - `+0x14` (`u32`): `frtsSysmemSize` (MUST be 0 when `frtsSysmemOffset == 0`)
+    // - `+0x18` (`u64`): `frtsVidmemOffset` (distance from FB end, 128 KiB aligned)
+    // - `+0x20` (`u32`): `frtsVidmemSize` (`0x10_0000` = 1 MiB)
+    if frts_from_fb_end != 0 {
+        p[24..32].copy_from_slice(&frts_from_fb_end.to_le_bytes());
+        p[32..36].copy_from_slice(&FRTS_BYTES.to_le_bytes());
+    }
     p[36..36 + HASH_BYTES].copy_from_slice(fmc.hash);
     p[84..84 + PUBLIC_KEY_BYTES].copy_from_slice(fmc.public_key);
     p[468..468 + SIGNATURE_BYTES].copy_from_slice(fmc.signature);
@@ -170,7 +181,7 @@ pub fn write_cot_packet(
     Ok(())
 }
 
-/// Writes the 88-byte `GSP_FMC_BOOT_PARAMS` structure.
+/// Writes the 88-byte R580 `GSP_FMC_BOOT_PARAMS` structure.
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<(), FspError> {
     if out.len() < FMC_ARGS_BYTES {
         return Err(FspError::Truncated);
@@ -183,6 +194,38 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
     dst[36..40].copy_from_slice(&1u32.to_le_bytes());
     dst[40..44].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
     dst[48..56].copy_from_slice(&libos_dma.to_le_bytes());
+    Ok(())
+}
+
+/// Writes the 256-byte R620 (`621.01`) `GSP_FMC_BOOT_PARAMS` structure (`0x1409584c0`).
+///
+/// Layout (`[A]` from `621.01` `nvlddmkm.sys` `kgspPopulateGspFmcBootParams`):
+/// - `+0x00`: `magic = 0x2043_4d46` (`"FMC "`)
+/// - `+0x04`: `u16 size = 0x0100` (256 bytes)
+/// - `+0x40`: `bootGspRmParams.target = 1` (`DMA_TARGET_COHERENT_SYSTEM`)
+/// - `+0x44`: `bootGspRmParams.size = 0x100` (`sizeof(GspFwWprMeta)`)
+/// - `+0x48`: `bootGspRmParams.addr = wpr_meta_dma`
+/// - `+0x5c`: `u8 bIsGspRmBoot = 1`
+/// - `+0x80`: `gspRmParams.target = 1` (`DMA_TARGET_COHERENT_SYSTEM`)
+/// - `+0x88`: `gspRmParams.bootArgsOffset = libos_dma`
+pub fn write_fmc_args_r620(
+    out: &mut [u8],
+    wpr_meta_dma: u64,
+    libos_dma: u64,
+) -> Result<(), FspError> {
+    if out.len() < FMC_ARGS_R620_BYTES {
+        return Err(FspError::Truncated);
+    }
+    let dst = &mut out[..FMC_ARGS_R620_BYTES];
+    dst.fill(0);
+    dst[0x00..0x04].copy_from_slice(&FMC_ARGS_R620_MAGIC.to_le_bytes());
+    dst[0x04..0x06].copy_from_slice(&(FMC_ARGS_R620_BYTES as u16).to_le_bytes());
+    dst[0x40..0x44].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
+    dst[0x44..0x48].copy_from_slice(&256u32.to_le_bytes());
+    dst[0x48..0x50].copy_from_slice(&wpr_meta_dma.to_le_bytes());
+    dst[0x5c] = 1;
+    dst[0x80..0x84].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
+    dst[0x88..0x90].copy_from_slice(&libos_dma.to_le_bytes());
     Ok(())
 }
 
@@ -294,6 +337,26 @@ mod tests {
         );
         assert_eq!(
             u64::from_le_bytes(args[48..56].try_into().unwrap()),
+            0x4_0000_0000
+        );
+
+        let mut args620 = [0u8; FMC_ARGS_R620_BYTES];
+        write_fmc_args_r620(&mut args620, 0x3_0000_0000, 0x4_0000_0000).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(args620[0x00..0x04].try_into().unwrap()),
+            FMC_ARGS_R620_MAGIC
+        );
+        assert_eq!(
+            u16::from_le_bytes(args620[0x04..0x06].try_into().unwrap()),
+            256
+        );
+        assert_eq!(
+            u64::from_le_bytes(args620[0x48..0x50].try_into().unwrap()),
+            0x3_0000_0000
+        );
+        assert_eq!(args620[0x5c], 1);
+        assert_eq!(
+            u64::from_le_bytes(args620[0x88..0x90].try_into().unwrap()),
             0x4_0000_0000
         );
     }

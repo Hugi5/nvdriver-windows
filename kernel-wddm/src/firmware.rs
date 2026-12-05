@@ -240,3 +240,119 @@ pub unsafe fn load_driver_store_gsp(family: ArchFamily) -> Result<FirmwareBuffer
     unsafe { RtlInitUnicodeString(&mut name, ptr) };
     unsafe { load_firmware_file(&mut name) }
 }
+
+/// Loads the staged GB20x ELF32 GSP-FMC container (`\SystemRoot\System32\drivers\fmc_gb202.bin`).
+#[inline(never)]
+pub unsafe fn load_driver_store_fmc_gb202() -> Result<FirmwareBuffer, NtStatus> {
+    const FMC_PATH: [u16; 44] = [
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'R' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'\\' as u16,
+        b'd' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'\\' as u16,
+        b'f' as u16,
+        b'm' as u16,
+        b'c' as u16,
+        b'_' as u16,
+        b'g' as u16,
+        b'b' as u16,
+        b'2' as u16,
+        b'0' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        0,
+        0,
+    ];
+    let mut name = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut name, FMC_PATH.as_ptr()) };
+    unsafe { load_firmware_file(&mut name) }
+}
+
+/// Loads the staged GB20x RISC-V bootloader (`\SystemRoot\System32\drivers\bootloader_gb202.bin`).
+#[inline(never)]
+pub unsafe fn load_driver_store_bootloader_gb202() -> Result<FirmwareBuffer, NtStatus> {
+    const BL_PATH: [u16; 52] = [
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'R' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'\\' as u16,
+        b'd' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'\\' as u16,
+        b'b' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'l' as u16,
+        b'o' as u16,
+        b'a' as u16,
+        b'd' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'_' as u16,
+        b'g' as u16,
+        b'b' as u16,
+        b'2' as u16,
+        b'0' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        0,
+        0,
+        0,
+    ];
+    let mut name = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut name, BL_PATH.as_ptr()) };
+    unsafe { load_firmware_file(&mut name) }
+}

@@ -306,6 +306,12 @@ unsafe extern "system" {
         alertable: u8,
         timeout: *const i64,
     ) -> NtStatusRaw;
+    pub fn KeDelayExecutionThread(
+        wait_mode: i8,
+        alertable: u8,
+        interval: *const i64,
+    ) -> NtStatusRaw;
+    pub fn KeQueryUnbiasedInterruptTime() -> u64;
 
     pub fn KeBugCheckEx(
         bug_check_code: u32,

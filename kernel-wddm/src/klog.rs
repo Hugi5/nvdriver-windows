@@ -9,7 +9,7 @@ use crate::sync::SpinLock;
 
 pub const IOCTL_NV_ADMIN_READ_KLOG: u32 = 0x08DE_00F0;
 
-const KLOG_CAP: usize = 4096;
+const KLOG_CAP: usize = 16384;
 
 struct KlogBuf {
     len: usize,

@@ -11,6 +11,10 @@ use crate::gpu::gsp_boot::{
 pub const GSP_PAGE: u64 = 0x1000;
 /// Span covered by one BAR1 PD0 page: 256 PTEs of 2 MiB = 512 MiB.
 pub const BAR1_PD0_SPAN: u64 = 512 << 20;
+/// Standard LibOS3 log ring size (64 KiB: first u64 put pointer + PTE array).
+pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// `sizeof(msgqTxHeader)` (`0x20` bytes, followed immediately by `msgqRxHeader`).
+pub const MSGQ_TX_HEADER_BYTES: u64 = 0x20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutError {
@@ -152,6 +156,264 @@ pub fn build_libos3_args(
         LibosMemoryRegionLoc::Sysmem,
     ));
     table
+}
+
+/// Builds the canonical `LOGINIT` / `LOGINTR` / `LOGRM` / `RMARGS` LibOS3 init-args table
+/// matching `kgspSetupLibosInitArgs` (`nvdriver/src/nvidia/kernel/ga10x_gsp.rs`).
+pub fn build_libos3_rmargs(
+    log_init_pa: u64,
+    log_intr_pa: u64,
+    log_rm_pa: u64,
+    log_size: u64,
+    rmargs_pa: u64,
+) -> LibosInitArgsTable {
+    build_libos3_rmargs_r620(
+        log_init_pa,
+        log_intr_pa,
+        log_rm_pa,
+        log_size,
+        rmargs_pa,
+        0,
+        0,
+    )
+}
+
+/// Builds the R620 (`621.01` `0x1401ba110`) LibOS3 init-args table with optional `OOMRPT`
+/// (`0x4000` bytes) region after `RMARGS`.
+pub fn build_libos3_rmargs_r620(
+    log_init_pa: u64,
+    log_intr_pa: u64,
+    log_rm_pa: u64,
+    log_size: u64,
+    rmargs_pa: u64,
+    oom_report_pa: u64,
+    oom_report_size: u64,
+) -> LibosInitArgsTable {
+    let mut table = LibosInitArgsTable::empty();
+    let _ = table.push(LibosMemoryRegionInitArgument::new(
+        *b"LOGINIT\0",
+        log_init_pa,
+        log_size,
+        LibosMemoryRegionKind::Contiguous,
+        LibosMemoryRegionLoc::Sysmem,
+    ));
+    let _ = table.push(LibosMemoryRegionInitArgument::new(
+        *b"LOGINTR\0",
+        log_intr_pa,
+        log_size,
+        LibosMemoryRegionKind::Contiguous,
+        LibosMemoryRegionLoc::Sysmem,
+    ));
+    let _ = table.push(LibosMemoryRegionInitArgument::new(
+        *b"LOGRM\0\0\0",
+        log_rm_pa,
+        log_size,
+        LibosMemoryRegionKind::Contiguous,
+        LibosMemoryRegionLoc::Sysmem,
+    ));
+    let _ = table.push(LibosMemoryRegionInitArgument::new(
+        *b"RMARGS\0\0",
+        rmargs_pa,
+        GSP_PAGE,
+        LibosMemoryRegionKind::Contiguous,
+        LibosMemoryRegionLoc::Sysmem,
+    ));
+    if oom_report_pa != 0 && oom_report_size != 0 {
+        let _ = table.push(LibosMemoryRegionInitArgument::new(
+            *b"OOMRPT\0\0",
+            oom_report_pa,
+            oom_report_size,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ));
+    }
+    table
+}
+
+/// Populates a LibOS3 log buffer header: first u64 is the put pointer (0), followed by the
+/// 4 KiB page physical addresses of the log buffer itself (`write_log_ptes`).
+pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> Result<(), LayoutError> {
+    let pages = len / GSP_PAGE;
+    let needed = (8 + pages * 8) as usize;
+    if buf.len() < needed || (dma & 0xfff) != 0 {
+        return Err(LayoutError::Truncated);
+    }
+    buf[0..8].copy_from_slice(&0u64.to_le_bytes());
+    for i in 0..pages {
+        let off = (8 + i * 8) as usize;
+        buf[off..off + 8].copy_from_slice(&(dma + i * GSP_PAGE).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Shared-memory layout of GSP-RM command and message queues (`PTE array + cmdq + msgq`),
+/// matching `nvdriver/src/nvidia/src/gpu/ga10x_gsp.rs::Queues`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Queues {
+    pub ptes: u64,
+    pub ptes_bytes: u64,
+    pub cmdq: u64,
+    pub msgq: u64,
+    pub queue_bytes: u64,
+    /// Number of 4 KiB ring entries per queue after the 4 KiB header page.
+    pub count: u32,
+}
+
+impl Queues {
+    pub const fn new(queue_bytes: u64) -> Self {
+        let pages = 2 * queue_bytes / GSP_PAGE;
+        let ptes = pages + (pages * 8).div_ceil(GSP_PAGE);
+        let ptes_bytes = align_up(ptes * 8, GSP_PAGE);
+        Self {
+            ptes,
+            ptes_bytes,
+            cmdq: ptes_bytes,
+            msgq: ptes_bytes + queue_bytes,
+            queue_bytes,
+            count: ((queue_bytes - GSP_PAGE) / GSP_PAGE) as u32,
+        }
+    }
+
+    pub const fn total_bytes(&self) -> u64 {
+        self.ptes_bytes + 2 * self.queue_bytes
+    }
+
+    /// CPU command-queue write pointer offset inside `shm`.
+    pub const fn cmdq_write_ptr(&self) -> u64 {
+        self.cmdq + 0x10
+    }
+
+    /// GSP command-queue read pointer offset inside `shm` (in status queue's `msgqRxHeader`).
+    pub const fn cmdq_read_ptr(&self) -> u64 {
+        self.msgq + MSGQ_TX_HEADER_BYTES
+    }
+
+    /// GSP status-queue write pointer offset inside `shm`.
+    pub const fn msgq_write_ptr(&self) -> u64 {
+        self.msgq + 0x10
+    }
+
+    /// CPU status-queue read pointer offset inside `shm` (in command queue's `msgqRxHeader`).
+    pub const fn msgq_read_ptr(&self) -> u64 {
+        self.cmdq + MSGQ_TX_HEADER_BYTES
+    }
+
+    pub const fn cmdq_entry(&self, index: u32) -> u64 {
+        self.cmdq + GSP_PAGE + (index as u64) * GSP_PAGE
+    }
+
+    pub const fn msgq_entry(&self, index: u32) -> u64 {
+        self.msgq + GSP_PAGE + (index as u64) * GSP_PAGE
+    }
+
+    /// Writes the `shm` PTE array and `cmdq` `msgqTxHeader` into the head of `shm`.
+    pub fn write_headers(&self, shm: &mut [u8], dma: u64) -> Result<(), LayoutError> {
+        let need = (self.cmdq + GSP_PAGE) as usize;
+        if shm.len() < need || (dma & 0xfff) != 0 {
+            return Err(LayoutError::Truncated);
+        }
+        for i in 0..self.ptes {
+            let off = (i * 8) as usize;
+            shm[off..off + 8].copy_from_slice(&(dma + i * GSP_PAGE).to_le_bytes());
+        }
+        let tx = self.cmdq as usize;
+        shm[tx..tx + 4].copy_from_slice(&0u32.to_le_bytes()); // version
+        shm[tx + 4..tx + 8].copy_from_slice(&(self.queue_bytes as u32).to_le_bytes()); // size
+        shm[tx + 8..tx + 12].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // msgSize
+        shm[tx + 12..tx + 16].copy_from_slice(&self.count.to_le_bytes()); // msgCount
+        shm[tx + 16..tx + 20].copy_from_slice(&0u32.to_le_bytes()); // writePtr
+        shm[tx + 20..tx + 24].copy_from_slice(&1u32.to_le_bytes()); // flags
+        shm[tx + 24..tx + 28].copy_from_slice(&(MSGQ_TX_HEADER_BYTES as u32).to_le_bytes()); // rxHdrOff
+        shm[tx + 28..tx + 32].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // entryOff
+        Ok(())
+    }
+
+    /// Writes `GSP_ARGUMENTS_CACHED` (`RMARGS`) into a 4 KiB page (R580 legacy layout).
+    pub fn write_rm_args(&self, page: &mut [u8], shm_dma: u64) -> Result<(), LayoutError> {
+        if page.len() < 0x38 {
+            return Err(LayoutError::Truncated);
+        }
+        page[0..8].copy_from_slice(&shm_dma.to_le_bytes());
+        page[8..12].copy_from_slice(&(self.ptes as u32).to_le_bytes());
+        page[0x10..0x18].copy_from_slice(&self.cmdq.to_le_bytes());
+        page[0x18..0x20].copy_from_slice(&self.msgq.to_le_bytes());
+        page[0x30] = 1; // bDmemStack
+        Ok(())
+    }
+
+    /// Writes the R620 (`621.01` `0x1401b8a20`) `GSP_ARGUMENTS_CACHED` (`"GSP "` + `0x00c8`)
+    /// into a 4 KiB page.
+    pub fn write_rm_args_r620(&self, page: &mut [u8], shm_dma: u64) -> Result<(), LayoutError> {
+        if page.len() < 0xc8 {
+            return Err(LayoutError::Truncated);
+        }
+        page[..0xc8].fill(0);
+        // +0x00: "GSP " (`0x20505347`), +0x04: u16 size (`0x00c8`)
+        page[0x00..0x04].copy_from_slice(&0x2050_5347u32.to_le_bytes());
+        page[0x04..0x06].copy_from_slice(&0x00c8u16.to_le_bytes());
+        // +0x08: boot flags (`0x2` = normal boot with DMEM stack, verified at `0x1401b8af0`)
+        page[0x08..0x10].copy_from_slice(&2u64.to_le_bytes());
+        // +0x10: queue flags (`0` = non-encrypted)
+        // +0x18: sharedMemPhysAddr, +0x20: cmdQueueOffset, +0x28: statQueueOffset
+        page[0x18..0x20].copy_from_slice(&shm_dma.to_le_bytes());
+        page[0x20..0x28].copy_from_slice(&self.cmdq.to_le_bytes());
+        page[0x28..0x30].copy_from_slice(&self.msgq.to_le_bytes());
+        // +0x30..+0x48: hdrSize (0x18), msgElementSize (0x1000), maxMsgSize (0x10000),
+        // numRetries (4), pageShift (12), pageTableEntryCount (`self.ptes`)
+        page[0x30..0x34].copy_from_slice(&0x18u32.to_le_bytes());
+        page[0x34..0x38].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes());
+        page[0x38..0x3c].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        page[0x3c..0x40].copy_from_slice(&4u32.to_le_bytes());
+        page[0x40..0x44].copy_from_slice(&12u32.to_le_bytes());
+        page[0x44..0x48].copy_from_slice(&(self.ptes as u32).to_le_bytes());
+        Ok(())
+    }
+}
+
+/// Parses an external GSP RISC-V bootloader firmware blob (`nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC`
+/// container or flat RISC-V image), returning `(image, code_offset, data_offset, manifest_offset)`.
+pub fn parse_riscv_bootloader(bytes: &[u8]) -> Result<(&[u8], u32, u32, u32), LayoutError> {
+    if bytes.is_empty() {
+        return Err(LayoutError::Truncated);
+    }
+    let rd32 = |o: usize| -> Result<u32, LayoutError> {
+        let end = o.checked_add(4).ok_or(LayoutError::Truncated)?;
+        let s = bytes.get(o..end).ok_or(LayoutError::Truncated)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if bytes.len() >= 4 && rd32(0)? == 0x10de {
+        let version = rd32(4)?;
+        if version != 1 {
+            return Err(LayoutError::Unsupported);
+        }
+        let hdr_off = rd32(12)? as usize;
+        let data_off = rd32(16)? as usize;
+        let data_len = rd32(20)? as usize;
+        if data_len == 0 {
+            return Err(LayoutError::BadLayout);
+        }
+        let end = data_off
+            .checked_add(data_len)
+            .ok_or(LayoutError::Truncated)?;
+        let img = bytes.get(data_off..end).ok_or(LayoutError::Truncated)?;
+        if hdr_off != 0 && hdr_off.checked_add(0x34).is_some_and(|e| e <= data_off) {
+            let desc_ver = rd32(hdr_off)?;
+            if desc_ver >= 5 {
+                let manifest_offset = rd32(hdr_off + 0x20)?;
+                let data_offset = rd32(hdr_off + 0x28)?;
+                let code_offset = rd32(hdr_off + 0x30)?;
+                if manifest_offset as usize >= data_len
+                    || data_offset as usize >= data_len
+                    || code_offset as usize >= data_len
+                {
+                    return Err(LayoutError::BadLayout);
+                }
+                return Ok((img, code_offset, data_offset, manifest_offset));
+            }
+        }
+        return Ok((img, 0, 0, 0));
+    }
+    Ok((bytes, 0, 0, 0))
 }
 
 /// Locates the PCI expansion ROM signature (`0xAA55`) and BIT (`"BIT\0"`) header in a VBIOS slice.

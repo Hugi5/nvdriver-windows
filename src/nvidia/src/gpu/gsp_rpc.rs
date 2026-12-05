@@ -554,29 +554,28 @@ fn wr_u64(out: &mut [u8], off: usize, v: u64) {
 /// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).
 pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
 
-/// Exact wire layout of `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes, ported from `nvdriver`).
+/// Exact wire layout of `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes, matching `nvdriver/src/nvidia/src/gpu/ga10x_gsp.rs`
+/// `write_system_info` verified on real Turing/Ampere/Ada/Blackwell silicon).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSystemInfo {
-    pub gpu_phys_addr: u64,
-    pub gpu_phys_fb_addr: u64,
-    pub gpu_phys_inst_addr: u64,
-    pub gpu_phys_io_addr: u64,
-    pub nv_domain_bus_device_func: u64,
-    pub sim_access_buf_phys_addr: u64,
-    pub notify_op_shared_surf_addr: u64,
-    pub pcie_power_control_value: u64,
-    pub pcie_config_bdf: u64,
-    pub os_tick_freq: u64,
-    pub max_user_va: u64,
-    pub pci_vendor_device_id: u32,
-    pub pci_sub_id: u32,
-    pub pci_rev_id: u32,
-    pub pcie_power_control_present: u32,
-    pub is_passthru: bool,
-    pub chip_flags: u32,
-    pub pci_domain: u16,
-    pub gsp_log_timestamp_freq: u64,
-    pub os_wall_clock_ns: u64,
+    pub gpu_phys_addr: u64,             // +0x00 BAR0 physical address
+    pub gpu_phys_fb_addr: u64,          // +0x08 BAR1 physical address
+    pub gpu_phys_inst_addr: u64,        // +0x10 BAR2/BAR3 physical address
+    pub gpu_phys_io_addr: u64,          // +0x18 PCI I/O BAR (0 on Blackwell)
+    pub nv_domain_bus_device_func: u64, // +0x20 (domain << 32) | (bus << 8) | slot
+    pub max_user_va: u64,               // +0x48
+    pub pci_config_mirror_base: u32,    // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
+    pub pci_config_mirror_size: u32,    // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
+    pub pci_vendor_device_id: u32,      // +0x58 (device << 16) | vendor
+    pub pci_sub_id: u32,                // +0x5c (subsys_dev << 16) | subsys_ven
+    pub pci_rev_id: u32,                // +0x60 revision
+    pub cl_pdb_properties: u64,         // +0x70 bit 0 = PCIe root port / sysmem access
+    pub behind_bridge: bool,            // +0x7c bGpuBehindBridge
+    pub flr_supported: bool,            // +0x7d bFlrSupported
+    pub bar0_64b: bool,                 // +0x7e b64bBar0Supported
+    pub is_passthru: bool,              // +0x34a bIsPassthru
+    pub link_cap: u32,                  // +0x384 PCI_EXP_LNKCAP
+    pub host_page_size: u64,            // +0x398 host PAGE_SIZE (0x1000)
 }
 
 impl GspSystemInfo {
@@ -590,24 +589,35 @@ impl GspSystemInfo {
         wr_u64(out, 0x10, self.gpu_phys_inst_addr);
         wr_u64(out, 0x18, self.gpu_phys_io_addr);
         wr_u64(out, 0x20, self.nv_domain_bus_device_func);
-        wr_u64(out, 0x28, self.sim_access_buf_phys_addr);
-        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
-        wr_u64(out, 0x38, self.pcie_power_control_value);
-        wr_u64(out, 0x40, self.pcie_config_bdf);
-        wr_u64(out, 0x48, self.os_tick_freq);
-        wr_u32(out, 0x50, self.max_user_va as u32);
-        wr_u32(out, 0x54, (self.max_user_va >> 32) as u32);
+        wr_u64(out, 0x48, self.max_user_va);
+        wr_u32(out, 0x50, self.pci_config_mirror_base);
+        wr_u32(out, 0x54, self.pci_config_mirror_size);
         wr_u32(out, 0x58, self.pci_vendor_device_id);
         wr_u32(out, 0x5c, self.pci_sub_id);
         wr_u32(out, 0x60, self.pci_rev_id);
-        wr_u32(out, 0x64, self.pcie_power_control_present);
-        out[0x68] = u8::from(self.is_passthru);
-        wr_u32(out, 0x344, self.chip_flags);
-        let dom = self.pci_domain.to_le_bytes();
-        out[0x348] = dom[0];
-        out[0x349] = dom[1];
-        wr_u64(out, 0x350, self.gsp_log_timestamp_freq);
-        wr_u64(out, 0x398, self.os_wall_clock_ns);
+        wr_u64(
+            out,
+            0x70,
+            if self.cl_pdb_properties != 0 {
+                self.cl_pdb_properties
+            } else {
+                1
+            },
+        );
+        out[0x7c] = u8::from(self.behind_bridge);
+        out[0x7d] = u8::from(self.flr_supported);
+        out[0x7e] = u8::from(self.bar0_64b);
+        out[0x34a] = u8::from(self.is_passthru);
+        wr_u32(out, 0x384, self.link_cap);
+        wr_u64(
+            out,
+            0x398,
+            if self.host_page_size != 0 {
+                self.host_page_size
+            } else {
+                0x1000
+            },
+        );
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
     }
 
@@ -621,21 +631,19 @@ impl GspSystemInfo {
             gpu_phys_inst_addr: rd_u64(bytes, 0x10),
             gpu_phys_io_addr: rd_u64(bytes, 0x18),
             nv_domain_bus_device_func: rd_u64(bytes, 0x20),
-            sim_access_buf_phys_addr: rd_u64(bytes, 0x28),
-            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
-            pcie_power_control_value: rd_u64(bytes, 0x38),
-            pcie_config_bdf: rd_u64(bytes, 0x40),
-            os_tick_freq: rd_u64(bytes, 0x48),
-            max_user_va: u64::from(rd_u32(bytes, 0x50)) | (u64::from(rd_u32(bytes, 0x54)) << 32),
+            max_user_va: rd_u64(bytes, 0x48),
+            pci_config_mirror_base: rd_u32(bytes, 0x50),
+            pci_config_mirror_size: rd_u32(bytes, 0x54),
             pci_vendor_device_id: rd_u32(bytes, 0x58),
             pci_sub_id: rd_u32(bytes, 0x5c),
             pci_rev_id: rd_u32(bytes, 0x60),
-            pcie_power_control_present: rd_u32(bytes, 0x64),
-            is_passthru: bytes[0x68] != 0,
-            chip_flags: rd_u32(bytes, 0x344),
-            pci_domain: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
-            gsp_log_timestamp_freq: rd_u64(bytes, 0x350),
-            os_wall_clock_ns: rd_u64(bytes, 0x398),
+            cl_pdb_properties: rd_u64(bytes, 0x70),
+            behind_bridge: bytes[0x7c] != 0,
+            flr_supported: bytes[0x7d] != 0,
+            bar0_64b: bytes[0x7e] != 0,
+            is_passthru: bytes[0x34a] != 0,
+            link_cap: rd_u32(bytes, 0x384),
+            host_page_size: rd_u64(bytes, 0x398),
         })
     }
 }
@@ -824,8 +832,24 @@ pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Res
     let mut entries = [RegistryEntry {
         name: "",
         value: RegistryValue::Dword(0),
-    }; 6];
+    }; 9];
     let mut n = 0usize;
+    // Canonical base registry keys GSP-RM always boots with (matching `nvdriver` `REGISTRY`).
+    entries[n] = RegistryEntry {
+        name: "RMSecBusResetEnable",
+        value: RegistryValue::Dword(1),
+    };
+    n += 1;
+    entries[n] = RegistryEntry {
+        name: "RMForcePcieConfigSave",
+        value: RegistryValue::Dword(1),
+    };
+    n += 1;
+    entries[n] = RegistryEntry {
+        name: "RMDevidCheckIgnore",
+        value: RegistryValue::Dword(1),
+    };
+    n += 1;
     if cfg.enable_resizable_bar {
         entries[n] = RegistryEntry {
             name: "EnableResizableBar",

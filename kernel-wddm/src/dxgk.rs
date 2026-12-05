@@ -1304,11 +1304,29 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         );
     }
 
-    // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + CPU sequencer).
+    // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
     // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
     if !ctx.gsp_session.is_null() {
+        let pci_bus = if !dev_info.translated_resource_list.is_null() {
+            let rl = unsafe { &*dev_info.translated_resource_list };
+            if rl.count > 0 {
+                rl.list[0].bus_number
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let gsp = unsafe { &mut *ctx.gsp_session };
-        let gsp_res = unsafe { gsp.try_start_live(&mut ctx.bar0_map, identity, bar1.size) };
+        let gsp_res =
+            unsafe { gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus) };
+        klog::record(
+            b"GspDone",
+            u64::from(gsp.ready),
+            u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
+            u64::from(pci_bus),
+            0,
+        );
         unsafe {
             DbgPrintEx(
                 DPFLTR_IHVVIDEO_ID,
@@ -1343,7 +1361,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     if !ctx.gsp_session.is_null() {
-        unsafe { (*ctx.gsp_session).release_dma() };
+        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
@@ -2516,7 +2534,7 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             if gsp.ready {
-                let _ = gsp.live_queue.sync_tail(&ctx.bar0_map);
+                let _ = gsp.msgq_used();
             }
         }
         ctx.wddm_state.record_dpc_completed();

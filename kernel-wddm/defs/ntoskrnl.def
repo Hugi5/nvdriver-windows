@@ -14,9 +14,11 @@ EXPORTS
     KeAcquireSpinLockAtDpcLevel
     KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
+    KeDelayExecutionThread
     KeGetCurrentIrql
     KeInitializeEvent
     KeInitializeSpinLock
+    KeQueryUnbiasedInterruptTime
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
     KeWaitForSingleObject

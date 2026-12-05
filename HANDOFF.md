@@ -4,7 +4,32 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-04 — Wave 14 Live Stock `621.01` RTX 5090 Silicon Wire Verification COMPLETE; Ready for Wave 15)
+## 0. Latest Status (2026-12-05 — Wave 15 Stage 2 Live RTX 5090 GSP-RM Bring-Up In Progress)
+
+- **Stage 1 (`[H]`) COMPLETE (`35cd9d9`):** Live `nvdriver_wddm` KMD loaded cleanly on RTX 5090 (`Status: OK`, `ProblemCode: 0`, zero BSODs/minidumps, BAR0/1/2 + `PMC_BOOT_0=0x1b2000a1` / `PMC_BOOT_42=0x1b2a1000` = `GB202`, live `UMDRIVERPRIVATE` `0xCDF8`/`0x040D`, live `NVWN`/`NVDA` `D3DKMTEscape`, live `\\.\NvAdminDevice` `0x08DE0004` + `0x08DE0008` + 19 RM controls, clean disable/re-enable cycle).
+- **Stage 2 Live Silicon Checkpoint (`v0.3.1.0..v0.3.26.0`, ZERO BSODs, Reboot-Free Hot-Swap Verified):**
+  - **Unsigned `.sys` (`target/wddm/nvdriver_wddm.sys`):** `95,232` bytes, SHA-256 `103f107e43adb477ae36c26df0b00a2d892e8a7ea6b6052475f74201729bb16e` (`ntoskrnl.exe` only: 34 imports, `largest_stack: 600`, `simd_instructions: 0`, `validate_all.ps1` 6/6 PASS).
+  - **R620 (`621.01`) Struct & Boot Path Parity Fixes Implemented (`[A]`/`[H]`):**
+    - Upgraded `GSP_ARGUMENTS_CACHED` (`rmargs`) to R620 `"GSP "` (`0x20505347`, `0x00c8` B, shifted queue geometry) and LibOS3 `libos_args` with `OOMRPT` (`0x4000` B) in `src/nvidia/src/gpu/ga10x_gsp.rs` + `kernel-wddm/src/gsp_session.rs`.
+    - Added `crash_report_dma` (`0x1000` B) to `GspFwWprMeta (+0xe0/+0xe8)` and verified `GB202` PROD `fmc_gb202.bin` / `bootloader_gb202.bin` archive selection (`0x140642c18`, `0x1406427de`).
+    - Fixed `GB20X_PMU_RESERVED` from `580.178.04`'s `0x0192_0000` to `621.01`'s `0x0090_0000` (`KernelPmu + 0x120` `0x1417e6f76` -> `0x1406a8060`) and `frtsVidmemOffset` 128 KiB alignment (`0x00b2_0000`).
+    - Fixed `\Device\NvAdminDevice` teardown in `RemoveDevice` so hot-swapping between stock `621.01` (`oem68.inf`) and `nvdriver_wddm_dev` works cleanly without rebooting.
+  - **Live Silicon Progress (`[H]`):**
+    - FSP CoT (`868 B` `NVDM_TYPE_COT`) accepted (`error = 0`, `FSP_SCRATCH_GROUP_2 = 0x9f, 0, 0, 0xa`); GSP BootROM passed (`NV_PGSP_RISCV_BR_RETCODE = 3`); GSP-FMC parsed our `256 B` `"FMC "` `GSP_FMC_BOOT_PARAMS` and `256 B` `GspFwWprMeta`, dynamically programmed & locked live `WPR2` (`0x07e95200..0x07f53c00` for `v0.3.26.0`, `11.25 MiB` below usable FB top `0x07f5f00000`), then after `~78–94 ms` tore down WPR2 and exited with `NV_PBUS_SW_SCRATCH(55) (0x14dc) = 0x120b0aff` (`version=1, partition=1, additional_info=0x0b, error_code=0x0aff`, `MAILBOX0 = 0x00000aff`, CrashCat queue 7 empty).
+    - Ruled out via live A/B tests: `< 4 GiB` vs `> 4 GiB` DMA, CPU cache coherency, `crash_report_dma`, `sig[0]`, `bl_img[0]`, `radix3_addr`, `frtsSysmemOffset`, `fmc_args +0x5f/+0xc0`, `wpr_heap_size`, and `pmu_reserved_size`.
+    - **Next Step:** Identify the exact GSP-FMC Partition 1 check producing `additional_info=0x0b, error_code=0x0aff` (diff `kgspPopulateGspFmcBootParams` remaining flags `+0x20/+0x40/+0x5e/+0x60/+0x80/+0xf8`, `GspFwWprMeta +0xf0/+0xf1/+0xf2`, and pre-boot `NV_PMC_ENABLE`/BIF/FB MMIO state against stock `621.01`).
+  - **Staged Local Runtime Firmware (`C:\Windows\System32\drivers\`, NOT in git):**
+    - `gsp_ga10x.bin`: `18,262,168` B (`6c4de07caa7f494a...`)
+    - `fmc_gb202.bin`: `287,916` B (`8972f43dfd25b37c...`, SHA-384 verified PROD FMC from stock `621.01`)
+    - `bootloader_gb202.bin`: `290,944` B (`e5d7919451df5e41...`, `RM_RISCV_UCODE_DESC v7` PROD bootloader from stock `621.01`)
+  - **Target Device:** `PCI\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1\4&253C4BB5&0&0015` (VFIO RTX 5090, Bus `06:00.0`, VirtIO GPU `PCI\VEN_1AF4&DEV_1050` active as fallback display)
+  - **One-Command Rollback to Stock `621.01` (`oem68.inf`):**
+    ```powershell
+    pnputil /add-driver "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_20f49c6eb5c9b39b\nv_dispi.inf" /install
+    ```
+    *(Or remove our staged OEM INF via `pnputil /delete-driver <oemXX.inf> /uninstall /force` followed by `pnputil /scan-devices`, then restart `NVDisplay.ContainerLocalSystem`.)*
+
+### Previous Milestone (2026-12-04 — Wave 14 Live Stock `621.01` RTX 5090 Silicon Wire Verification COMPLETE, `7bc2e92`)
 
 - **Wave 14 (Live VFIO RTX 5090 Stock `621.01` Baseline Capture & Read-Only Wire Verification) complete and passing 6/6 `tools/validate_all.ps1` (`target/wddm/nvdriver_wddm.sys`: `73,728` bytes, SHA-256 `2c279024023b9cd2ebd300116365e5c628057de0f6c0bd6774f374b4243c7ddd`, `ntoskrnl.exe` only (29 imports), `largest_stack: 760`, `simd_instructions: 0`, `42/42` Rust tests + `7/7` PE gate self-tests):**
   - **Live VFIO RTX 5090 baseline captured (`[O]`, `target/captures/stock-621.01-rtx5090/`):** Verified `PCI\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1` (`Bus 00000000:06:00.0`, stock `621.01`, `oem68.inf`), live PCI BARs (BAR0 `64 MiB`, BAR1 `32 GiB` ReBAR via `CmResourceTypeMemoryLarge`, BAR2 `32 MiB`, MSI-X), DriverStore `gsp_ga10x.bin` (`18,262,168` B, `.fwversion = "620.67.01"`), `nvidia-smi -q`, and Vulkan `1.4.357`.
