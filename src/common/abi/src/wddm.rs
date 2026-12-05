@@ -51,7 +51,8 @@ pub const fn is_supported_dxgk_interface_version(version: u32) -> bool {
     ) || version >= 0x11007
 }
 
-/// Documented `DXGK_QUERYADAPTERINFOTYPE` values observed on the WDDM boundary.
+/// Documented kernel-mode `DXGK_QUERYADAPTERINFOTYPE` values (`d3dkmddi.h`) passed to
+/// `DxgkDdiQueryAdapterInfo` (`DXGKARG_QUERYADAPTERINFO.Type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum QueryAdapterInfoType {
@@ -60,16 +61,16 @@ pub enum QueryAdapterInfoType {
     QuerySegment = 2,
     QuerySegment2 = 4,
     QuerySegment3 = 5,
+    NumPowerComponents = 6,
+    QuerySegment4 = 11,
+    SegmentMemoryState = 12,
+    GpuMmuCaps = 13,
     PageTableLevelDesc = 14,
     PhysicalAdapterCaps = 15,
-    QuerySegment4 = 24,
-    DriverCapsExt = 25,
-    Wddm27Caps = 26,
-    Wddm30Caps = 27,
-    DdiVersion = 29,
-    GpuMmuCaps = 31,
-    Wddm32Caps = 34,
-    NodeMetadata = 46,
+    DisplayDriverCapsExt = 16,
+    GpuVersion = 27,
+    DeviceTypeCaps = 28,
+    WddmDeviceCaps = 29,
 }
 
 impl QueryAdapterInfoType {
@@ -80,16 +81,16 @@ impl QueryAdapterInfoType {
             2 => Some(Self::QuerySegment),
             4 => Some(Self::QuerySegment2),
             5 => Some(Self::QuerySegment3),
+            6 => Some(Self::NumPowerComponents),
+            11 => Some(Self::QuerySegment4),
+            12 => Some(Self::SegmentMemoryState),
+            13 => Some(Self::GpuMmuCaps),
             14 => Some(Self::PageTableLevelDesc),
             15 => Some(Self::PhysicalAdapterCaps),
-            24 => Some(Self::QuerySegment4),
-            25 => Some(Self::DriverCapsExt),
-            26 => Some(Self::Wddm27Caps),
-            27 => Some(Self::Wddm30Caps),
-            29 => Some(Self::DdiVersion),
-            31 => Some(Self::GpuMmuCaps),
-            34 => Some(Self::Wddm32Caps),
-            46 => Some(Self::NodeMetadata),
+            16 => Some(Self::DisplayDriverCapsExt),
+            27 => Some(Self::GpuVersion),
+            28 => Some(Self::DeviceTypeCaps),
+            29 => Some(Self::WddmDeviceCaps),
             _ => None,
         }
     }
@@ -1466,15 +1467,14 @@ mod tests {
         a.encode(&mut raw_a).unwrap();
         assert_eq!(UmdPrivateAllocData::decode(&raw_a).unwrap(), a);
 
-        assert_eq!(size_of::<QueryGpuMmuCaps>(), 0x20);
+        assert_eq!(size_of::<QueryGpuMmuCaps>(), 0x18);
         let mmu = QueryGpuMmuCaps {
-            flags: 0x07,
-            va_bit_count: 57,
-            page_table_level_count: 5,
-            sys_mem_seg_id: 1,
-            local_mem_seg_id: 2,
-            page_size_mask: 0x1f,
-            reserved: [0; 2],
+            flags: 0x11,
+            page_table_update_mode: 0,
+            va_bit_count: 48,
+            leaf_page_table_size_64k: 0x1000,
+            page_table_level_count: 4,
+            legacy_behaviors: 0,
         };
         let mut raw_m = [0u8; QueryGpuMmuCaps::SIZE];
         mmu.encode(&mut raw_m).unwrap();
@@ -1544,33 +1544,37 @@ impl Wire for UmdPrivateAllocData {
     }
 }
 
-/// WDDM `DXGK_GPUMMUCAPS` (`QueryAdapterInfoType::GpuMmuCaps = 31`, `0x20` B).
+/// Exact WDK `DXGK_GPUMMUCAPS` (`DXGKQAITYPE_GPUMMUCAPS = 13`, `0x18` B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct QueryGpuMmuCaps {
+    /// `+0x00`: `ReadOnlyMemorySupported (0x1) | CacheCoherentMemorySupported (0x10)`
     pub flags: u32,
+    /// `+0x04`: `DXGK_PAGETABLEUPDATEMODE` (`0` = `CPU_VIRTUAL`)
+    pub page_table_update_mode: u32,
+    /// `+0x08`: `VirtualAddressBitCount` (`48` for 4-level 4 KiB paging)
     pub va_bit_count: u32,
+    /// `+0x0c`: `LeafPageTableSizeFor64KPagesInBytes` (`0x1000`)
+    pub leaf_page_table_size_64k: u32,
+    /// `+0x10`: `PageTableLevelCount` (`4`)
     pub page_table_level_count: u32,
-    pub sys_mem_seg_id: u32,
-    pub local_mem_seg_id: u32,
-    pub page_size_mask: u32,
-    pub reserved: [u32; 2],
+    /// `+0x14`: `LegacyBehaviors`
+    pub legacy_behaviors: u32,
 }
 
 impl Wire for QueryGpuMmuCaps {
-    const SIZE: usize = 0x20;
+    const SIZE: usize = 0x18;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         Ok(Self {
             flags: rd(0x00),
-            va_bit_count: rd(0x04),
-            page_table_level_count: rd(0x08),
-            sys_mem_seg_id: rd(0x0c),
-            local_mem_seg_id: rd(0x10),
-            page_size_mask: rd(0x14),
-            reserved: [rd(0x18), rd(0x1c)],
+            page_table_update_mode: rd(0x04),
+            va_bit_count: rd(0x08),
+            leaf_page_table_size_64k: rd(0x0c),
+            page_table_level_count: rd(0x10),
+            legacy_behaviors: rd(0x14),
         })
     }
 
@@ -1578,13 +1582,11 @@ impl Wire for QueryGpuMmuCaps {
         check(bytes, Self::SIZE)?;
         let vals = [
             self.flags,
+            self.page_table_update_mode,
             self.va_bit_count,
+            self.leaf_page_table_size_64k,
             self.page_table_level_count,
-            self.sys_mem_seg_id,
-            self.local_mem_seg_id,
-            self.page_size_mask,
-            self.reserved[0],
-            self.reserved[1],
+            self.legacy_behaviors,
         ];
         for (i, v) in vals.iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());

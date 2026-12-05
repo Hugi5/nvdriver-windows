@@ -42,6 +42,11 @@ pub const IRP_MJ_COUNT: usize = 28;
 
 pub const IO_NO_INCREMENT: i8 = 0;
 
+/// `DbgPrintEx` component ID for IHV video drivers (`DPFLTR_IHVVIDEO_ID = 101`).
+pub const DPFLTR_IHVVIDEO_ID: u32 = 101;
+/// `DbgPrintEx` error level (`0`, always emitted to kernel debugger / DebugView).
+pub const DPFLTR_ERROR_LEVEL: u32 = 0;
+
 /// `nvdriver-windows` pool allocation tag (`'NVWN'`).
 pub const NVWIN_POOL_TAG: u32 = u32::from_le_bytes(*b"NVWN");
 
@@ -207,6 +212,18 @@ pub struct CmResourceList {
     pub list: [CmFullResourceDescriptor; 1],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<CmPartialResourceDescriptor>() == 0x14);
+    assert!(offset_of!(CmPartialResourceDescriptor, start) == 0x04);
+    assert!(offset_of!(CmPartialResourceDescriptor, length) == 0x0C);
+    assert!(core::mem::size_of::<CmPartialResourceList>() == 0x1C);
+    assert!(offset_of!(CmPartialResourceList, partial_descriptors) == 0x08);
+    assert!(core::mem::size_of::<CmFullResourceDescriptor>() == 0x24);
+    assert!(offset_of!(CmFullResourceDescriptor, partial_resource_list) == 0x08);
+    assert!(core::mem::size_of::<CmResourceList>() == 0x28);
+    assert!(offset_of!(CmResourceList, list) == 0x04);
+};
+
 #[link(name = "ntoskrnl")]
 unsafe extern "system" {
     pub fn ExAllocatePool2(flags: u64, number_of_bytes: usize, tag: u32) -> Pvoid;
@@ -333,6 +350,11 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+}
+
+#[link(name = "ntoskrnl")]
+unsafe extern "C" {
+    pub fn DbgPrintEx(component_id: u32, level: u32, format: *const u8, ...) -> NtStatusRaw;
 }
 
 #[link(name = "hal")]

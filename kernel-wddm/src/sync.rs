@@ -17,6 +17,8 @@ pub struct SpinLock {
     raw: UnsafeCell<KSpinLock>,
 }
 
+unsafe impl Sync for SpinLock {}
+
 impl SpinLock {
     pub const fn uninit() -> Self {
         Self {

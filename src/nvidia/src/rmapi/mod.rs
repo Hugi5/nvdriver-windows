@@ -991,26 +991,45 @@ pub fn fill_umdriver_private(
     Ok(())
 }
 
-/// Populates `DXGK_GPUMMUCAPS` (`QueryAdapterInfoType::GpuMmuCaps = 31`).
-pub fn fill_gpu_mmu_caps(identity: Option<ProbedIdentity>, out: &mut [u8]) -> Result<(), NvStatus> {
+/// Populates exact WDK `DXGK_GPUMMUCAPS` (`DXGKQAITYPE_GPUMMUCAPS = 13`, `0x18` B).
+/// Uses standard 4-level 48-bit (`9+9+9+9+12`) CPU-virtual page tables for clean WDDM 2.0+ bring-up.
+pub fn fill_gpu_mmu_caps(
+    _identity: Option<ProbedIdentity>,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() < QueryGpuMmuCaps::SIZE {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let family = identity.map_or(crate::gpu::chip_arch::ArchFamily::Blackwell2, |id| {
-        id.arch_family
-    });
-    let cap = crate::mmu::Architecture::from_arch_family(family).capability();
     let mmu = QueryGpuMmuCaps {
-        flags: 0x07, // ReadOnlyMemorySupported | DualPteSupported | CacheCoherent
-        va_bit_count: u32::from(cap.va_bits),
-        page_table_level_count: u32::from(cap.levels),
-        sys_mem_seg_id: 1,
-        local_mem_seg_id: 2,
-        page_size_mask: 0x1f,
-        reserved: [0; 2],
+        flags: 0x11, // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
+        page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
+        va_bit_count: 48,
+        leaf_page_table_size_64k: 0x1000,
+        page_table_level_count: 4,
+        legacy_behaviors: 0,
     };
     mmu.encode(&mut out[..QueryGpuMmuCaps::SIZE])
         .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+/// Populates exact WDK `DXGK_PAGE_TABLE_LEVEL_DESC` (`DXGKQAITYPE_PAGETABLELEVELDESC = 14`, `0x14` B)
+/// matching our 4-level 48-bit (`9+9+9+9+12`) page table hierarchy in Segment 1 (Aperture).
+pub fn fill_page_table_level_desc(level_index: u16, out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 0x14 || level_index >= 4 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    out.fill(0);
+    // +0x00: PageTableIndexBitCount = 9 (512 entries per level, 4*9 + 12 = 48 VA bits)
+    out[0x00..0x04].copy_from_slice(&9u32.to_le_bytes());
+    // +0x04: PageTableSegmentId = 1 (CPU-visible aperture segment)
+    out[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+    // +0x08: PagingProcessPageTableSegmentId = 1
+    out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
+    // +0x0c: PageTableSizeInBytes = 4096 (512 * 8B PTE/PDE)
+    out[0x0c..0x10].copy_from_slice(&0x1000u32.to_le_bytes());
+    // +0x10: PageTableAlignmentInBytes = 4096
+    out[0x10..0x14].copy_from_slice(&0x1000u32.to_le_bytes());
+    Ok(())
 }
 
 /// Populates WDDM 2.7 / 3.0 / 3.2 extended capability structs (`HwSch`, `WorkGraphs`, `Paravirt`).
@@ -1024,52 +1043,83 @@ pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// Populates `DXGK_NODEMETADATA` (`Type = 46`) for engine node `node_ordinal`:
-/// 0 = 3D, 1 = Copy, 2 = VideoDecode, 3 = VideoEncode, 4 = Compute.
+/// Populates exact WDK `DXGK_NODEMETADATA` (`0x4a` B) for `DxgkDdiGetNodeMetadata`:
+/// `+0x00` `EngineType`, `+0x04` `FriendlyName[32]` (UTF-16LE), `+0x44` `Flags`, `+0x48` `GpuMmuSupported`.
 pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 16 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
     // DXGK_ENGINE_TYPE: 1=3D, 2=VideoDecode, 3=VideoEncode, 5=Copy, 7=Compute
-    let eng_type: u32 = match node_ordinal {
-        0 => 1,
-        1 => 5,
-        2 => 2,
-        3 => 3,
-        _ => 7,
+    let (eng_type, name): (u32, &[u8]) = match node_ordinal {
+        0 => (1, b"3D"),
+        1 => (5, b"Copy"),
+        2 => (2, b"VideoDecode"),
+        3 => (3, b"VideoEncode"),
+        _ => (7, b"Compute"),
     };
     out[0..4].copy_from_slice(&eng_type.to_le_bytes());
+    if out.len() >= 0x44 {
+        for (i, &ch) in name.iter().take(31).enumerate() {
+            let off = 4 + i * 2;
+            out[off] = ch;
+            out[off + 1] = 0;
+        }
+    }
+    if out.len() >= 0x49 {
+        // +0x48: GpuMmuSupported = TRUE
+        out[0x48] = 1;
+    }
     Ok(())
 }
 
-/// Populates baseline WDDM 3.x `DXGK_DRIVERCAPS` (`Type = 1`) matching the key capability bits
-/// verified in `nvlddmkm.sys` (`0x14195f427..0x14195f4b4`: `VirtualAddressingSupported | GpuMmuSupported`
-/// at `+0x44` bits 10..11, 64-bit DMA address ceiling at `+0x00`).
+/// Populates exact x64 WDK `DXGK_DRIVERCAPS` (`DXGKQAITYPE_DRIVERCAPS = 1`, `0x23c..0x250` B).
+/// Offsets compiler-verified against WDK `10.0.28000.0\shared\d3dkmddi.h`.
 pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() < 0x244 {
+    if out.len() < 0x154 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
-    // +0x00: HighestAcceptableAddress (64-bit DMA capable)
-    out[0x00..0x08].copy_from_slice(&u64::MAX.to_le_bytes());
-    // +0x08: MaxAllocationListSlotId
-    out[0x08..0x0C].copy_from_slice(&0x1000u32.to_le_bytes());
-    // +0x0C: ApertureSegmentCommitLimit (256 MiB)
-    out[0x0C..0x10].copy_from_slice(&0x1000_0000u32.to_le_bytes());
-    // +0x40: SchedulingCaps (MultiEngineAware = bit 0)
-    out[0x40..0x44].copy_from_slice(&0x1u32.to_le_bytes());
-    // +0x44: MemoryManagementCaps (VirtualAddressingSupported bit 10 | GpuMmuSupported bit 11 = 0xC00)
-    out[0x44..0x48].copy_from_slice(&0x0000_0C00u32.to_le_bytes());
-    // +0x240: WDDM 3.x extended feature bits (bit 3 set as observed at 0x14195f434)
-    out[0x240..0x244].copy_from_slice(&0x8u32.to_le_bytes());
+    // +0x000: HighestAcceptableAddress (64-bit DMA capable)
+    out[0x000..0x008].copy_from_slice(&u64::MAX.to_le_bytes());
+    // +0x008: MaxAllocationListSlotId
+    out[0x008..0x00C].copy_from_slice(&0x1000u32.to_le_bytes());
+    // +0x010: ApertureSegmentCommitLimit (SIZE_T = 256 MiB)
+    out[0x010..0x018].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    // +0x018: MaxPointerWidth / +0x01c: MaxPointerHeight / +0x020: PointerCaps (Monochrome|Color)
+    out[0x018..0x01C].copy_from_slice(&64u32.to_le_bytes());
+    out[0x01C..0x020].copy_from_slice(&64u32.to_le_bytes());
+    out[0x020..0x024].copy_from_slice(&0x3u32.to_le_bytes());
+    // +0x040: SchedulingCaps (MultiEngineAware bit 0 | NoDmaPatching bit 3 = 0x9)
+    out[0x040..0x044].copy_from_slice(&0x9u32.to_le_bytes());
+    // +0x044: MemoryManagementCaps (VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x60)
+    out[0x044..0x048].copy_from_slice(&0x0000_0060u32.to_le_bytes());
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 1
+    out[0x04C..0x050].copy_from_slice(&1u32.to_le_bytes());
+    // +0x150: WDDMVersion = DXGKDDI_WDDMv2 (0x2000)
+    out[0x150..0x154].copy_from_slice(&0x2000u32.to_le_bytes());
+    if out.len() >= 0x219 {
+        // +0x218: SupportNonVGA = TRUE (secondary GPU alongside VirtIO fallback display)
+        out[0x218] = 1;
+    }
+    if out.len() >= 0x238 {
+        // +0x228: InternalGpuVirtualAddressRangeStart (4 GiB)
+        out[0x228..0x230].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
+        // +0x230: InternalGpuVirtualAddressRangeEnd (8 GiB)
+        out[0x230..0x238].copy_from_slice(&0x0000_0002_0000_0000u64.to_le_bytes());
+    }
+    if out.len() >= 0x239 {
+        // +0x238: SupportSurpriseRemoval = TRUE
+        out[0x238] = 1;
+    }
     Ok(())
 }
 
-/// Populates baseline `DXGK_QUERYSEGMENTOUT4` (`Type = 24`) header (`NbSegment = 2`:
-/// segment 1 = aperture, segment 2 = local VRAM; `PagingBufferSegmentId = 1`, `PagingBufferSize = 64 KiB`).
+/// Populates exact x64 WDK `DXGK_QUERYSEGMENTOUT4` (`DXGKQAITYPE_QUERYSEGMENT4 = 11`, `0x28` B)
+/// header (`NbSegment = 2`: segment 1 = aperture, segment 2 = local VRAM;
+/// `PagingBufferSegmentId = 1`, `PagingBufferSize = 64 KiB`, `SegmentDescriptorStride = 0x60`).
 pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() < 32 {
+    if out.len() < 0x28 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     // +0x00: NbSegment = 2 (aperture + local VRAM)
@@ -1078,6 +1128,61 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
     // +0x14: PagingBufferSize = 64 KiB
     out[0x14..0x18].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    // +0x18: PagingBufferPrivateDataSize = 0
+    out[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes());
+    // +0x20: SegmentDescriptorStride = sizeof(DXGK_SEGMENTDESCRIPTOR4) = 0x60 (if not larger)
+    let cur_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
+    if cur_stride < 0x60 {
+        out[0x20..0x28].copy_from_slice(&0x60u64.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Populates one `0x60`-byte x64 WDK `DXGK_SEGMENTDESCRIPTOR4` entry:
+/// - `seg_index == 0` (SegmentId 1): 256 MiB CPU-visible cache-coherent Aperture segment
+/// - `seg_index == 1` (SegmentId 2): Local VRAM segment backed by live PCIe BAR1
+pub fn fill_segment_descriptor4(
+    seg_index: u32,
+    bar1_phys: u64,
+    bar1_size: u64,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    if out.len() < 0x60 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    out[..0x60].fill(0);
+    match seg_index {
+        0 => {
+            // Aperture (0x1) | CpuVisible (0x4) | CacheCoherent (0x10) |
+            // PopulatedFromSystemMemory (0x40) | NonLocalBudgetGroup (0x100000)
+            let flags: u32 = 0x0010_0055;
+            let sz: u64 = 0x1000_0000; // 256 MiB
+            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
+            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
+            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
+            out[0x18..0x20].copy_from_slice(&sz.to_le_bytes());
+        }
+        1 => {
+            // CpuVisible (0x4) | LocalBudgetGroup (0x80000)
+            let flags: u32 = if bar1_phys != 0 && bar1_size >= 0x10_0000 {
+                0x0008_0004
+            } else {
+                0x0008_0000
+            };
+            // Report actual BAR1 VRAM aperture size (32 GiB on ReBAR RTX 5090), floor 256 MiB.
+            let sz: u64 = if bar1_size >= 0x10_0000 {
+                bar1_size
+            } else {
+                0x1000_0000
+            };
+            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
+            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
+            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
+            out[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+            out[0x28..0x30].copy_from_slice(&bar1_phys.to_le_bytes());
+        }
+        _ => return Err(NvStatus::INVALID_ARGUMENT),
+    }
     Ok(())
 }
 
@@ -2246,25 +2351,56 @@ mod tests {
             0x140
         );
 
-        // 3. QueryAdapterInfo GpuMmuCaps (57-bit 5-level for GB202, 49-bit 4-level for GV100) + NodeMetadata
+        // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 48-bit) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
         let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
-            (57, 5)
+            (48, 4)
         );
 
-        fill_gpu_mmu_caps(Some(gv100), &mut mmu_raw).unwrap();
-        let mmu_gv = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+        let mut pt_raw = [0u8; 0x14];
+        fill_page_table_level_desc(0, &mut pt_raw).unwrap();
+        assert_eq!(u32::from_le_bytes(pt_raw[0..4].try_into().unwrap()), 9);
         assert_eq!(
-            (mmu_gv.va_bit_count, mmu_gv.page_table_level_count),
-            (49, 4)
+            u32::from_le_bytes(pt_raw[12..16].try_into().unwrap()),
+            0x1000
         );
 
-        let mut node_raw = [0u8; 16];
+        let mut caps_raw = [0u8; 0x250];
+        fill_driver_caps_baseline(&mut caps_raw).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
+            0x60
+        );
+        assert_eq!(
+            u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
+            0x2000
+        );
+
+        let mut seg_hdr = [0u8; 0x28];
+        fill_query_segment4_header(&mut seg_hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
+        assert_eq!(
+            u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
+            0x60
+        );
+        let mut seg1 = [0u8; 0x60];
+        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, &mut seg1).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(seg1[0x28..0x30].try_into().unwrap()),
+            0x3828_0000_0000
+        );
+
+        let mut node_raw = [0u8; 0x4a];
         fill_node_metadata(0, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
+        assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 3); // VideoEncode
     }

@@ -8,12 +8,14 @@
 //!   - `0x90DE` -> handles `IRP_MJ_CREATE`, `IRP_MJ_CLOSE`, and `IRP_MJ_DEVICE_CONTROL(0x08DE0008)`.
 //!   - All other devices -> chains directly to `dxgkrnl`'s saved `MajorFunction[mj]`.
 
+use crate::dxgk::WddmAdapterContext;
 use crate::nt::{
     DeviceObject, DriverDispatchFn, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest,
     Irp, NtStatusRaw, RtlInitUnicodeString, UnicodeString, IO_NO_INCREMENT, IRP_MJ_CLOSE,
     IRP_MJ_COUNT, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
+use crate::sync::SpinLock;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use nv_win_abi::wddm::{IOCTL_NV_ADMIN_ENUM_ADAPTERS, IOCTL_NV_ADMIN_ESCAPE};
@@ -26,8 +28,25 @@ pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
 
 static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
+static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
+static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
+
+/// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
+pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    ACTIVE_ADAPTER_CTX.store(ctx, Ordering::Release);
+}
+
+/// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
+pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
+        ctx,
+        core::ptr::null_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
 
 // UTF-16LE "\Device\NvAdminDevice"
 const DEV_NAME_UTF16: [u16; 22] = [
@@ -120,11 +139,22 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
+    let identity = {
+        let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+        if ctx_ptr.is_null() {
+            None
+        } else {
+            unsafe { (*ctx_ptr).adapter.identity }
+        }
+    };
     let srv = unsafe { &mut *srv_ptr };
-    let res = if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
-        srv.dispatch_admin_enum_adapters(buf)
-    } else {
-        srv.dispatch_admin_ioctl(None, buf)
+    let res = {
+        let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+        if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
+            srv.dispatch_admin_enum_adapters(buf)
+        } else {
+            srv.dispatch_admin_ioctl(identity, buf)
+        }
     };
     match res {
         Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
@@ -217,6 +247,7 @@ pub unsafe fn create_admin_device_and_hook(driver_object: *mut DriverObject) -> 
         return NtStatus(link_st);
     }
 
+    unsafe { ADMIN_LOCK.init() };
     ADMIN_RM_SERVER.store(srv_ptr, Ordering::Release);
     ADMIN_DEVICE_OBJ.store(dev_obj, Ordering::Release);
 
