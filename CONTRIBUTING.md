@@ -23,21 +23,20 @@ Thank you for contributing to `nvdriver-windows` (`nvdriver_wddm.sys`)! This gui
 
 ## Local Validation Gate
 
-Before opening a pull request, run the offline build and test checks (once the Rust workspace is initialized; these do not require Administrator privileges or loading a kernel driver):
+Before opening a pull request, run the one-command offline validation gate (does not require Administrator privileges or loading a kernel driver):
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\validate_all.ps1
 ```
 
-When the Windows WDK / `cargo-wdk` build pipeline is configured, also build and audit `nvdriver_wddm.sys` against the binary hygiene gate and run any offline WDDM/GSP oracle tests (see [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md)).
+This runs all 6 mandatory gates: `cargo fmt --check` (workspace + `kernel-wddm`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, pure-Rust `nvdriver_wddm.sys` build (`tools/build_sys.ps1`), PE32+ kernel hygiene audit (`tools/check_kernel_module.py`), and PE gate self-tests (see [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md)).
 
-## Hardware Testing Safety
+## Hardware Testing Safety & Common VM Setup Gotchas
 
-- **Always prefer a disposable VFIO Windows VM** (QEMU/KVM on Linux host or Hyper-V DDA) with test-signing and KDNET WinDbg enabled rather than bare metal (see [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)).
+- **Always prefer a disposable VFIO Windows VM** (QEMU/KVM on Linux host or Hyper-V DDA) with a fallback virtual display (e.g., VirtIO GPU DOD), test-signing, and KDNET WinDbg enabled rather than bare metal (see [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)).
+- **Disable UEFI Secure Boot *before* running `bcdedit /set testsigning on`:** Default Windows 11 OVMF/UEFI VMs boot with Secure Boot enabled (`Confirm-SecureBootUEFI == True`), which causes `bcdedit /set testsigning on` to fail with `"The value is protected by Secure Boot policy and cannot be modified or deleted."` If Secure Boot was enabled, you must (1) disable Secure Boot in OVMF/UEFI and reboot, (2) run `bcdedit /set testsigning on`, and (3) **reboot a second time** because Windows Code Integrity (`ci.dll`) only reads `testsigning` at boot. See the full checklist (including WDK `Inf2Cat.exe` install and `NTE_PERM` certificate fixes) in [docs/GPU_BRINGUP_GUIDE.md#21-common-vm-setup-gotchas-secure-boot-double-reboot-wdk--signing](docs/GPU_BRINGUP_GUIDE.md#21-common-vm-setup-gotchas-secure-boot-double-reboot-wdk--signing).
 - Never force a PCI bus reset on a GPU bound to stock `nvlddmkm.sys` (or Linux `nvidia.ko` on a VFIO host).
-- Never modify host Secure Boot / `bcdedit` settings unless you are working on a dedicated test machine.
+- Never modify host Secure Boot / `bcdedit` settings unless you are working on a dedicated test machine or disposable VM.
 - After VM or hardware runs, verify clean driver unload/disable in Device Manager and attach exact Windows build, WDK version, commit SHA, GPU PCI ID, and WinDbg / Event Viewer logs to your issue or PR.
 
 ## Pull Request Guidelines
