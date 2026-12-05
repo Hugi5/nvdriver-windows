@@ -56,17 +56,21 @@ if ($Sign) {
     if (-not $SignTool) {
         throw "signtool.exe not found under Windows Kits."
     }
-    $Cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $CertSubject } | Select-Object -First 1
+    $StorePath = "Cert:\LocalMachine\My"
+    $SignStoreArg = "/sm"
+    $Cert = Get-ChildItem $StorePath -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq $CertSubject } | Select-Object -First 1
     if (-not $Cert) {
-        Write-Host "Creating self-signed test certificate ($CertSubject) in Cert:\CurrentUser\My"
-        $Cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation Cert:\CurrentUser\My
+        Write-Host "Creating self-signed test certificate ($CertSubject) in $StorePath"
+        $Cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation $StorePath -KeyExportPolicy Exportable
     }
+    $CerPath = Join-Path $OutDir "nvdriver_wddm_test.cer"
+    Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
     $Targets = @((Join-Path $OutDir "nvdriver_wddm.sys"))
     $CatPath = Join-Path $OutDir "nvdriver_wddm.cat"
     if (Test-Path $CatPath) { $Targets += $CatPath }
     foreach ($t in $Targets) {
         Write-Host "Test-signing $t"
-        & $SignTool sign /v /fd SHA256 /s My /sha1 $Cert.Thumbprint $t
+        & $SignTool sign /v /fd SHA256 $SignStoreArg /s My /sha1 $Cert.Thumbprint $t
         if ($LASTEXITCODE -ne 0) { throw "signtool failed on $t ($LASTEXITCODE)" }
     }
 }
