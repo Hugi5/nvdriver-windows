@@ -20,7 +20,7 @@ use crate::nt::{
     ObfDereferenceObject, Pvoid, RtlInitUnicodeString, UnicodeString, DPFLTR_ERROR_LEVEL,
     DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
-use crate::pci::{extract_all_bars_from_cm_resource_list, MappedBar0};
+use crate::pci::{extract_all_bars_from_cm_resource_list, try_function_level_reset, MappedBar0};
 use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -34,6 +34,7 @@ use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
+use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::Aperture;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
@@ -1307,36 +1308,125 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
     // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
     if !ctx.gsp_session.is_null() {
-        let pci_bus = if !dev_info.translated_resource_list.is_null() {
-            let rl = unsafe { &*dev_info.translated_resource_list };
-            if rl.count > 0 {
-                rl.list[0].bus_number
+        let mut sbr_restart_pending = false;
+        if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
+            // Wait up to 6 seconds for FSP GFW/ROM boot to finish (`THERM_FSP_BOOT_COMPLETE == 0xff`).
+            // Right after a PCIe Secondary Bus Reset, FSP temporarily holds `WPR2_LO=0, WPR2_HI=0x0e00`
+            // until FSP boot completes and clears WPR2 to `0x7ffffe00..0x0`.
+            let mut waited_ms: u32 = 0;
+            let mut fsp_done = ctx
+                .bar0_map
+                .read32(nv_win_core::gpu::fsp::THERM_FSP_BOOT_COMPLETE);
+            let wait_50ms: i64 = -500_000;
+            while (fsp_done & 0xff) != nv_win_core::gpu::fsp::FSP_BOOT_SUCCESS && waited_ms < 6_000
+            {
+                unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_50ms) };
+                waited_ms += 50;
+                fsp_done = ctx
+                    .bar0_map
+                    .read32(nv_win_core::gpu::fsp::THERM_FSP_BOOT_COMPLETE);
+            }
+            let wpr_lo = ctx
+                .bar0_map
+                .read32(nv_win_core::gpu::gsp_boot::NV_PFB_PRI_MMU_WPR2_ADDR_LO);
+            let wpr_hi = ctx
+                .bar0_map
+                .read32(nv_win_core::gpu::gsp_boot::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+            klog::record(
+                b"FspWait",
+                u64::from(waited_ms),
+                u64::from(fsp_done),
+                u64::from(wpr_lo),
+                u64::from(wpr_hi),
+            );
+
+            // If FSP boot is complete AND WPR2 is still latched from a prior abnormal GSP shutdown,
+            // invoke Windows `pci.sys`'s sanctioned `GUID_DEVICE_RESET_INTERFACE_STANDARD` V2 reset
+            // to clear WPR2 cleanly without rebooting the VM.
+            if (fsp_done & 0xff) == nv_win_core::gpu::fsp::FSP_BOOT_SUCCESS
+                && nv_win_core::gpu::gsp_boot::is_wpr2_up(&ctx.bar0_map)
+            {
+                klog::record(b"FlrTrig", u64::from(wpr_lo), u64::from(wpr_hi), 0, 0);
+                unsafe { ctx.bar0_map.unmap() };
+                let flr_st = unsafe { try_function_level_reset(ctx.physical_device_object) };
+                if flr_st == crate::nt::STATUS_PENDING {
+                    // Async `SecondaryBusReset` causes Windows PnP to immediately Stop/Remove/Start
+                    // this device stack onto the freshly reset GPU; skip GSP boot on the dying instance.
+                    klog::record(b"FlrPend", u64::from(flr_st as u32), 0, 0, 0);
+                    sbr_restart_pending = true;
+                } else {
+                    let wait_250ms: i64 = -2_500_000;
+                    unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_250ms) };
+                    if let Some(remapped) = unsafe { MappedBar0::map(bar0) } {
+                        ctx.bar0_map = remapped;
+                        let mut post_ms: u32 = 0;
+                        let mut post_fsp = ctx
+                            .bar0_map
+                            .read32(nv_win_core::gpu::fsp::THERM_FSP_BOOT_COMPLETE);
+                        while (post_fsp & 0xff) != nv_win_core::gpu::fsp::FSP_BOOT_SUCCESS
+                            && post_ms < 6_000
+                        {
+                            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_50ms) };
+                            post_ms += 50;
+                            post_fsp = ctx
+                                .bar0_map
+                                .read32(nv_win_core::gpu::fsp::THERM_FSP_BOOT_COMPLETE);
+                        }
+                        klog::record(
+                            b"FlrPost",
+                            u64::from(flr_st as u32),
+                            u64::from(post_fsp),
+                            u64::from(
+                                ctx.bar0_map.read32(
+                                    nv_win_core::gpu::gsp_boot::NV_PFB_PRI_MMU_WPR2_ADDR_LO,
+                                ),
+                            ),
+                            u64::from(
+                                ctx.bar0_map.read32(
+                                    nv_win_core::gpu::gsp_boot::NV_PFB_PRI_MMU_WPR2_ADDR_HI,
+                                ),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if !sbr_restart_pending {
+            let pci_bus = if !dev_info.translated_resource_list.is_null() {
+                let rl = unsafe { &*dev_info.translated_resource_list };
+                if rl.count > 0 {
+                    rl.list[0].bus_number
+                } else {
+                    0
+                }
             } else {
                 0
+            };
+            let gsp = unsafe { &mut *ctx.gsp_session };
+            let gsp_res = unsafe {
+                gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
+            };
+            if gsp.ready && gsp.static_info.fb_length != 0 {
+                ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
             }
-        } else {
-            0
-        };
-        let gsp = unsafe { &mut *ctx.gsp_session };
-        let gsp_res =
-            unsafe { gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus) };
-        klog::record(
-            b"GspDone",
-            u64::from(gsp.ready),
-            u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
-            u64::from(pci_bus),
-            0,
-        );
-        unsafe {
-            DbgPrintEx(
-                DPFLTR_IHVVIDEO_ID,
-                DPFLTR_ERROR_LEVEL,
-                c"[nvdriver_wddm] StartDevice GSP ready=%u res=0x%x\n"
-                    .as_ptr()
-                    .cast(),
-                u32::from(gsp.ready),
-                gsp_res.err().map_or(0u32, |e| e.0),
+            klog::record(
+                b"GspDone",
+                u64::from(gsp.ready),
+                u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
+                u64::from(pci_bus),
+                0,
             );
+            unsafe {
+                DbgPrintEx(
+                    DPFLTR_IHVVIDEO_ID,
+                    DPFLTR_ERROR_LEVEL,
+                    c"[nvdriver_wddm] StartDevice GSP ready=%u res=0x%x\n"
+                        .as_ptr()
+                        .cast(),
+                    u32::from(gsp.ready),
+                    gsp_res.err().map_or(0u32, |e| e.0),
+                );
+            }
         }
     }
 
@@ -2534,7 +2624,7 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             if gsp.ready {
-                let _ = gsp.msgq_used();
+                let _ = gsp.msgq_used(&ctx.bar0_map);
             }
         }
         ctx.wddm_state.record_dpc_completed();

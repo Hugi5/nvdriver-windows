@@ -13,8 +13,9 @@ use crate::klog::{self, IOCTL_NV_ADMIN_READ_KLOG};
 use crate::nt::{
     DeviceObject, DriverDispatchFn, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest,
-    Irp, NtStatusRaw, RtlInitUnicodeString, UnicodeString, IO_NO_INCREMENT, IRP_MJ_CLOSE,
-    IRP_MJ_COUNT, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    Irp, NtStatusRaw, RtlInitUnicodeString, UnicodeString, DO_DEVICE_INITIALIZING, IO_NO_INCREMENT,
+    IRP_MJ_CLOSE, IRP_MJ_COUNT, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG,
+    POOL_FLAG_NON_PAGED,
 };
 use crate::sync::SpinLock;
 use core::mem::size_of;
@@ -373,6 +374,12 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
     ADMIN_USE_FALLBACK_NAME.store(use_fallback, Ordering::Release);
     ADMIN_RM_SERVER.store(srv_ptr, Ordering::Release);
     ADMIN_DEVICE_OBJ.store(dev_obj, Ordering::Release);
+    // Devices created outside `DriverEntry` (inside `DxgkDdiAddDevice`) MUST clear
+    // `DO_DEVICE_INITIALIZING` (`0x80`) or `CreateFileW(\\.\NvAdminDevice)` fails with
+    // `STATUS_NO_SUCH_DEVICE` (`ERROR_NO_SUCH_DEVICE = 433`).
+    unsafe {
+        (*dev_obj).flags &= !DO_DEVICE_INITIALIZING;
+    }
     NtStatus::SUCCESS
 }
 

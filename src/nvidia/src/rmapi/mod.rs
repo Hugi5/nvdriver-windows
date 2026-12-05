@@ -120,6 +120,13 @@ impl RmServer {
         self.vram_used = 0;
     }
 
+    /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
+    pub fn set_vram_total(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.vram_total = bytes;
+        }
+    }
+
     fn has_client(&self, h_client: u32) -> bool {
         h_client != 0 && self.clients.contains(&h_client)
     }

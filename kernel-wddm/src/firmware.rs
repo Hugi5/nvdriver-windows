@@ -356,3 +356,61 @@ pub unsafe fn load_driver_store_bootloader_gb202() -> Result<FirmwareBuffer, NtS
     unsafe { RtlInitUnicodeString(&mut name, BL_PATH.as_ptr()) };
     unsafe { load_firmware_file(&mut name) }
 }
+
+/// Loads the staged R620 secondary falcon microcode archive (`\SystemRoot\System32\drivers\ucodes_ga10x.bin`).
+#[inline(never)]
+pub unsafe fn load_driver_store_ucodes_ga10x() -> Result<FirmwareBuffer, NtStatus> {
+    const UCODES_PATH: [u16; 48] = [
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'R' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'\\' as u16,
+        b'd' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'\\' as u16,
+        b'u' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'd' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'_' as u16,
+        b'g' as u16,
+        b'a' as u16,
+        b'1' as u16,
+        b'0' as u16,
+        b'x' as u16,
+        b'.' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        0,
+        0,
+        0,
+    ];
+    let mut name = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut name, UCODES_PATH.as_ptr()) };
+    unsafe { load_firmware_file(&mut name) }
+}

@@ -20,10 +20,14 @@ pub const WPR2_META_GUARD_SIZE: u64 = 0x10_0000;
 /// `kpmuReservedMemorySizeGet` (`KernelPmu + 0x120`) on GB202..GB207 in R620 (`621.01`
 /// `0x1417e6f76` -> `0x1406a8060`): `0x0090_0000` (9 MiB, 128 KiB-aligned via `0x140327370`).
 pub const GB20X_PMU_RESERVED: u64 = 0x0090_0000;
-/// Bare-metal GB202..GB207 `nonWprHeapSize` (`621.01` `0x140642e18` -> `0x30_0000` + `0x3_0000`).
-pub const GB20X_NON_WPR_HEAP_SIZE: u64 = 0x33_0000;
+/// Bare-metal GB202..GB207 R620 (`621.01`) `nonWprHeapSize` (`0x0135_0000` = 19.3125 MiB,
+/// verified live against `621.01` on RTX 5090 `[H]`).
+pub const GB20X_NON_WPR_HEAP_SIZE: u64 = 0x0135_0000;
+/// Bare-metal GB202..GB207 R620 (`621.01`) `gspFwHeapSize` (`0x0320_0000` = 50 MiB,
+/// verified live against `621.01` on RTX 5090 `[H]`).
+pub const GB20X_WPR_HEAP_SIZE: u64 = 0x0320_0000;
 /// Bare-metal GB202..GB207 R620 (`621.01` `0x140642262` + `0x1406422d4`) WPR2 heap extra bytes
-/// (`0x120_0000` + `0x370_0000` = `0x490_0000` = 73 MiB -> 172 MiB total on 32 GiB RTX 5090).
+/// (`0x120_0000` + `0x370_0000` = `0x490_0000` = 73 MiB).
 pub const GB20X_HEAP_EXTRA_BYTES: u32 = 0x490_0000;
 
 /// Key GSP RISC-V / Falcon & WPR2 MMIO register offsets (`GB202`).
@@ -39,26 +43,37 @@ pub const RISCV_CPUCTL_ACTIVE: u32 = 1 << 7;
 pub const NV_PFB_PRI_MMU_WPR2_ADDR_LO: u32 = 0x001f_a824;
 pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: u32 = 0x001f_a828;
 
-/// `_kgspLockdownReleasedOrFmcError` (`GH100`/`GB202`):
-/// - `Ok(true)` when `MAILBOX0 == 0` and `FALCON_HWCFG2.RISCV_BR_PRIV_LOCKDOWN == 0`
-/// - `Ok(false)` while `MAILBOX0/1` still hold `fmc_args_dma` or lockdown is still active
-/// - `Err(mb0)` when `MAILBOX0` reports a non-zero FMC boot error code.
+/// `kgspIsWpr2Up_GH100` (`621.01` `0x140955850`): returns `true` when WPR2 is already locked
+/// (`NV_PFB_PRI_MMU_WPR2_ADDR_HI >= 0x10`, ignoring PCIe bus-drop `u32::MAX`).
+pub fn is_wpr2_up(io: &impl crate::gpu::MmioAccess) -> bool {
+    let hi = io.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+    hi != u32::MAX && hi >= 0x10
+}
+
+/// `_kgspLockdownReleasedOrFmcError` (`GH100`/`GB202`, verified in `621.01` `0x140956be0..0x140956c3b`):
+/// - `Ok(false)` while `MAILBOX0/1` still hold `fmc_args_dma`
+/// - `Ok(true)` once `FALCON_HWCFG2.RISCV_BR_PRIV_LOCKDOWN == 0` (even if LibOS3 already overwrote
+///   `MAILBOX0/1` with `rmargs_pa + 0xc8` right after handoff)
+/// - `Ok(false)` while lockdown is still active and `MAILBOX0 == 0`
+/// - `Err(mb0)` when lockdown is still active and `MAILBOX0` reports a non-zero FMC error code.
 pub fn poll_gh100_bcr_boot_done(
     io: &impl crate::gpu::MmioAccess,
     fmc_args_dma: u64,
 ) -> Result<bool, u32> {
     let mb0 = io.read32(NV_PGSP_FALCON_MAILBOX0);
-    if mb0 == 0 {
-        let hwcfg2 = io.read32(NV_PGSP_FALCON_HWCFG2);
-        return Ok((hwcfg2 & FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0);
-    }
     if mb0 == (fmc_args_dma as u32) {
         let mb1 = io.read32(NV_PGSP_FALCON_MAILBOX1);
         if mb1 == ((fmc_args_dma >> 32) as u32) {
             return Ok(false);
         }
     }
-    let _ = io.read32(NV_PGSP_FALCON_HWCFG2);
+    let hwcfg2 = io.read32(NV_PGSP_FALCON_HWCFG2);
+    if (hwcfg2 & FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0 {
+        return Ok(true);
+    }
+    if mb0 == 0 {
+        return Ok(false);
+    }
     Err(mb0)
 }
 
@@ -603,5 +618,54 @@ mod tests {
             u64::from_le_bytes(wire[0..8].try_into().unwrap()),
             GSP_FW_WPR_META_MAGIC
         );
+    }
+
+    #[test]
+    fn poll_bcr_handles_post_handoff_mailbox_and_wpr2_guard() {
+        struct MockBcr {
+            mb0: u32,
+            mb1: u32,
+            hwcfg2: u32,
+            wpr2_hi: u32,
+        }
+        impl crate::gpu::MmioAccess for MockBcr {
+            fn read32(&self, offset: u32) -> u32 {
+                match offset {
+                    NV_PGSP_FALCON_MAILBOX0 => self.mb0,
+                    NV_PGSP_FALCON_MAILBOX1 => self.mb1,
+                    NV_PGSP_FALCON_HWCFG2 => self.hwcfg2,
+                    NV_PFB_PRI_MMU_WPR2_ADDR_HI => self.wpr2_hi,
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let fmc_args = 0x0000_0004_7fed_9000u64;
+        // Still running FMC with fmc_args in MB0/1
+        let mut io = MockBcr {
+            mb0: fmc_args as u32,
+            mb1: (fmc_args >> 32) as u32,
+            hwcfg2: 0x8187_a7f7,
+            wpr2_hi: 0,
+        };
+        assert_eq!(poll_gh100_bcr_boot_done(&io, fmc_args), Ok(false));
+        assert!(!is_wpr2_up(&io));
+
+        // Lockdown still active + genuine FMC error (0xaff)
+        io.mb0 = 0xaff;
+        assert_eq!(poll_gh100_bcr_boot_done(&io, fmc_args), Err(0xaff));
+
+        // Lockdown cleared (`0x8187_87f7`) + LibOS3 already wrote `rmargs_pa + 0xc8` into MB0/1
+        io.hwcfg2 = 0x8187_87f7;
+        io.mb0 = 0x7fed_c0c8;
+        io.mb1 = 0x4;
+        io.wpr2_hi = 0x07f5_5c00;
+        assert_eq!(poll_gh100_bcr_boot_done(&io, fmc_args), Ok(true));
+        assert!(is_wpr2_up(&io));
+
+        // Bus drop (`u32::MAX`) must not falsely trigger WPR2-up guard
+        io.wpr2_hi = u32::MAX;
+        assert!(!is_wpr2_up(&io));
     }
 }

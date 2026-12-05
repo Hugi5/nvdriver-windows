@@ -162,10 +162,15 @@ impl ConfidentialComputeState {
     }
 
     /// Probes `NV_PFB_PRI_MMU_CC_CTL` to detect hardware Confidential Compute mode.
+    /// Rejects PCIe bus drop (`u32::MAX`) and NVIDIA PRI fault markers (`0xbadf_xxxx`).
     pub fn probe_hw(&mut self, io: &impl MmioAccess) -> Result<bool, NvStatus> {
         let ctl = io.read32(NV_PFB_PRI_MMU_CC_CTL);
         if ctl == u32::MAX {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        if (ctl & 0xffff_0000) == 0xbadf_0000 {
+            self.hw_cc_enabled = false;
+            return Ok(false);
         }
         self.hw_cc_enabled = (ctl & MMU_CC_CTL_ENABLE_BIT) != 0;
         Ok(self.hw_cc_enabled)
@@ -239,6 +244,11 @@ mod tests {
         assert_eq!(cc.complete_spdm_handshake(), NvStatus::OK);
         assert!(cc.spdm_session_ready);
         assert_eq!(cc.key_rotation_epoch, 1);
+
+        // PRI fault markers (`0xbadf_xxxx`) must never falsely enable CC mode.
+        regs.cc_ctl = 0xbadf_5101;
+        assert_eq!(cc.probe_hw(&regs), Ok(false));
+        assert!(!cc.hw_cc_enabled);
 
         regs.tail = u32::MAX;
         assert_eq!(

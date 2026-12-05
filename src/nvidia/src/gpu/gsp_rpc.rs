@@ -80,6 +80,9 @@ pub mod gmcapi_cmd {
     pub const GSP_INIT: u32 = 0x0001_0001;
     pub const EXEC_GENERIC_BOOTLOADER: u32 = 0x0001_0002;
     pub const EXEC_HS_BINARY: u32 = 0x0001_0003;
+    /// `0x0001_0004` (`621.01` `0x1401ba4eb`): 8-byte `u64` flags payload (`0` = full driver
+    /// unload; bit 0 = suspend).
+    pub const GSP_UNLOAD: u32 = 0x0001_0004;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
 }
@@ -411,6 +414,81 @@ pub fn pack_message_620(
     Ok((total, elem_count))
 }
 
+/// Packs an R620 MCTP+NVDM `NVDM_TYPE_GMCAPI` (`0x26`) command frame (`0x18` MCTP header +
+/// `0x28` `GMCAPI_HEADER` + `payload`) into `frame`, returning `(total_bytes, element_pages)`.
+pub fn pack_gmcapi_620(
+    frame: &mut [u8],
+    header: &GmcApiHeader,
+    payload: &[u8],
+) -> Result<(usize, u32), Error> {
+    let gmc_len = GMCAPI_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or(Error::BadLength)?;
+    if gmc_len > RPC_MAX_LENGTH_620 {
+        return Err(Error::BadLength);
+    }
+    let total = MSG_ELEM_HDR_620_NO_ENC + gmc_len;
+    let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
+    if frame.len() < total {
+        return Err(Error::BufferTooSmall);
+    }
+    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
+    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
+    frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
+    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
+    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_GMCAPI).to_le_bytes());
+    frame[0x10..0x14].copy_from_slice(&(gmc_len as u32).to_le_bytes());
+    header.encode(
+        &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
+    )?;
+    frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..total].copy_from_slice(payload);
+    Ok((total, elem_count))
+}
+
+/// Validates an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` envelope and returns `(nvdm_type, nvdm_payload)`.
+/// Works for both `NVDM_TYPE_RM_RPC` (`0x25`) and `NVDM_TYPE_GMCAPI` (`0x26`).
+pub fn unpack_raw_620(frame: &[u8], encrypted: bool) -> Result<(u8, &[u8]), Error> {
+    let hdr_bytes = if encrypted {
+        MSG_ELEM_HDR_620_WITH_ENC
+    } else {
+        MSG_ELEM_HDR_620_NO_ENC
+    };
+    if frame.len() < hdr_bytes {
+        return Err(Error::BufferTooSmall);
+    }
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    if magic == MCTP_MAGIC_SEEN {
+        return Err(Error::StaleMessage);
+    }
+    if magic != MCTP_MAGIC {
+        return Err(Error::BadSignature);
+    }
+    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
+    if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
+        return Err(Error::BadVersion);
+    }
+    if nvdm_header_vendor_id(nvdm_hdr) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
+        return Err(Error::BadSignature);
+    }
+    if mctp_payload_size < hdr_bytes || mctp_payload_size > frame.len() {
+        return Err(Error::BadLength);
+    }
+    let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
+    let nvdm_size = u32::from_le_bytes([
+        frame[nvdm_size_off],
+        frame[nvdm_size_off + 1],
+        frame[nvdm_size_off + 2],
+        frame[nvdm_size_off + 3],
+    ]) as usize;
+    let end = hdr_bytes.checked_add(nvdm_size).ok_or(Error::BadLength)?;
+    if end > frame.len() {
+        return Err(Error::BadLength);
+    }
+    Ok((nvdm_header_type(nvdm_hdr), &frame[hdr_bytes..end]))
+}
+
 /// Validates and unpacks an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame.
 pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeader, &[u8]), Error> {
     let hdr_bytes = if encrypted {
@@ -621,6 +699,97 @@ impl GspSystemInfo {
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
     }
 
+    /// Encodes the R620 (`621.01` `0x1401adba0`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) 64-bit
+    /// TLV input stream containing PCI identity, BAR0/1/2/IO addresses, BDF, bus/OS types,
+    /// VA/page-size config, feature masks, and `"NVRM"` / `"621.01"` version tags.
+    pub fn encode_r620_gsp_init_tlv(&self, out: &mut [u8]) -> Result<usize, Error> {
+        let host_pg = if self.host_page_size != 0 {
+            self.host_page_size as u32
+        } else {
+            0x1000
+        };
+        let words: [u64; 46] = [
+            // Tag 0x0001: PCI device/subsys/rev (3 x u32)
+            0x0000_0003_1000_0001,
+            (u64::from(self.pci_sub_id) << 32) | u64::from(self.pci_vendor_device_id),
+            u64::from(self.pci_rev_id),
+            // Tag 0x1010: BAR0, BAR1, BAR2, IO physical addresses (4 x u64)
+            0x0000_0004_2000_1010,
+            self.gpu_phys_addr,
+            self.gpu_phys_fb_addr,
+            self.gpu_phys_inst_addr,
+            self.gpu_phys_io_addr,
+            // Tag 0x1020: nvDomainBusDeviceFunc (1 x u64)
+            0x0000_0001_2000_1020,
+            self.nv_domain_bus_device_func,
+            // Tag 0x0070: bus type = 1 (PCIe, verified at 621.01 0x1401adcc1)
+            0x0000_0001_0000_0070,
+            // Tag 0x0071: OS type = 2 (Windows, verified at 621.01 0x1401add12)
+            0x0000_0002_0000_0071,
+            // Tag 0x0010..0x0011: pciConfigMirrorBase (lo32) + pciConfigMirrorSize (hi32)
+            // (verified at 621.01 0x1401add87 and gsp_ga10x.bin rm.elf 0x19352ac/0x1935292 -> s6+0x50/0x54)
+            0x0000_0002_1000_0010,
+            (u64::from(self.pci_config_mirror_size) << 32) | u64::from(self.pci_config_mirror_base),
+            // Tag 0x0031: inline u32 = 0
+            0x0000_0000_0000_0031,
+            // Tag 0x0050: upstream bridge IDs (3 x u32)
+            0x0000_0003_1000_0050,
+            0,
+            0,
+            // Tag 0x1030: 1 x u64 = 0
+            0x0000_0001_2000_1030,
+            0,
+            // Tag 0x0020: inline u32 = 0
+            0x0000_0000_0000_0020,
+            // Tag 0x1031: maxUserVa + osTime (2 x u64)
+            0x0000_0002_2000_1031,
+            self.max_user_va,
+            0,
+            // Tag 0x0078: hostPageSize = 0x1000 (verified at 621.01 0x1401ae062 -> 0x14001ae90)
+            (u64::from(host_pg) << 32) | 0x0000_0078,
+            // Tag 0x00a0..0x00a2: mandatory RM timeouts (1.8s, 1.8s, 30s; verified at 621.01 0x1401ae08f
+            // and enforced non-zero in gsp_ga10x.bin rm.elf 0x1938ed6..0x1938ef6)
+            0x0000_0003_1000_00a0,
+            0x001b_7740_001b_7740,
+            0x0000_0000_01c9_c380,
+            // Tag 0x0040: hypervisor type + domain (2 x u32, verified at 621.01 0x1401ae376 -> 0x1401c4ac9)
+            0x0000_0002_1000_0040,
+            4,
+            // Tag 0x0060: inline u32 = 0 (CPU/OS capability flags)
+            0x0000_0000_0000_0060,
+            // Tag 0x1000: feature flag bitmasks (4 x u64, 0x20 verified at 621.01 0x1401ae539)
+            0x0000_0004_2000_1000,
+            0,
+            0x20,
+            0,
+            0,
+            // Tag 0x1100: driver tag string "NVRM\0" (len 5)
+            0x0000_0005_3000_1100,
+            u64::from_le_bytes(*b"NVRM\0\0\0\0"),
+            // Tag 0x1101: driver version string "621.01\0" (len 7)
+            0x0000_0007_3000_1101,
+            u64::from_le_bytes(*b"621.01\0\0"),
+            // Tag 0x1102: build CL (`0x025594e5` matching 621.01 gsp_ga10x.bin 0x1938bec)
+            0x0255_94e5_0000_1102,
+            // Tag 0x1110: ABI revision = 3 (verified at 621.01 0x1401ae77f)
+            0x0000_0003_0000_1110,
+            // Tag 0x3070 + 0x3071: minimal registry entry ("RmGspLogLevel\0" = 0) so rm.elf
+            // `0x1935794` sets `bRegistryInitialized = 1` (verified at 621.01 0x1401ad4f7..0x1401ad55a).
+            0x0000_000e_3000_3070,
+            u64::from_le_bytes(*b"RmGspLog"),
+            u64::from_le_bytes(*b"Level\0\0\0"),
+            0x0000_0000_0000_3071,
+        ];
+        let total = words.len() * 8;
+        if out.len() < total {
+            return Err(Error::BufferTooSmall);
+        }
+        for (i, &w) in words.iter().enumerate() {
+            wr_u64(out, i * 8, w);
+        }
+        Ok(total)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return Err(Error::BufferTooSmall);
@@ -715,6 +884,103 @@ impl GspStaticConfigInfo {
             sm_count: rd_u32(bytes, 0x2c),
             gpu_name,
         })
+    }
+
+    /// Decodes an R620 `GMCAPI_CMD_GSP_INIT` (`0x0101_0001`) 64-bit TLV response stream
+    /// (walker verified at `621.01` `0x14064a0e0`, tag table at `0x1401b35a0`) into
+    /// `GspStaticConfigInfo`.
+    pub fn decode_r620_gsp_init_tlv(bytes: &[u8]) -> Result<Self, Error> {
+        let mut out = Self::default();
+        let word_count = bytes.len() / 8;
+        let mut wi = 0usize;
+        while wi < word_count {
+            let hdr = rd_u64(bytes, wi * 8);
+            wi += 1;
+            let tag = (hdr & 0xffff) as u32;
+            let kind = ((hdr >> 28) & 0xf) as u8;
+            let hi32 = (hdr >> 32) as u32;
+            match kind {
+                0 => {
+                    // Inline u32 for `tag`.
+                    match tag {
+                        0x0ff0 => out.internal_client = hi32,
+                        0x0ff1 => out.internal_device = hi32,
+                        0x0ff2 => out.internal_subdevice = hi32,
+                        _ => {}
+                    }
+                }
+                1 => {
+                    // `hi32` contiguous u32 tags (`tag + i`).
+                    let count = hi32 as usize;
+                    let extra_words = count.saturating_mul(4).div_ceil(8);
+                    if wi + extra_words > word_count {
+                        return Err(Error::BadLength);
+                    }
+                    let base_off = wi * 8;
+                    for i in 0..count {
+                        let v = rd_u32(bytes, base_off + i * 4);
+                        match tag.wrapping_add(i as u32) {
+                            0x0ff0 => out.internal_client = v,
+                            0x0ff1 => out.internal_device = v,
+                            0x0ff2 => out.internal_subdevice = v,
+                            _ => {}
+                        }
+                    }
+                    wi += extra_words;
+                }
+                2 => {
+                    // `hi32` contiguous u64 tags (`tag + i`).
+                    let count = hi32 as usize;
+                    if wi + count > word_count {
+                        return Err(Error::BadLength);
+                    }
+                    let base_off = wi * 8;
+                    for i in 0..count {
+                        let v = rd_u64(bytes, base_off + i * 8);
+                        match tag.wrapping_add(i as u32) {
+                            0x1010 => out.fb_length = v,
+                            0x1020 => out.bar1_pde_base = v,
+                            0x1021 => out.bar2_pde_base = v,
+                            0x1080 => out.vmmu_segment_size = v,
+                            _ => {}
+                        }
+                    }
+                    wi += count;
+                }
+                3 => {
+                    // Byte/string blob (`hi32` bytes).
+                    let byte_len = hi32 as usize;
+                    let extra_words = byte_len.div_ceil(8);
+                    if wi + extra_words > word_count {
+                        return Err(Error::BadLength);
+                    }
+                    let base_off = wi * 8;
+                    if tag == 0x2000 {
+                        let n = byte_len.min(out.gpu_name.len());
+                        copy_slice(&mut out.gpu_name[..n], &bytes[base_off..base_off + n]);
+                    }
+                    wi += extra_words;
+                }
+                4 => {
+                    // Single-tag u32 array (`hi32` elements).
+                    let extra_words = (hi32 as usize).saturating_mul(4).div_ceil(8);
+                    if wi + extra_words > word_count {
+                        return Err(Error::BadLength);
+                    }
+                    wi += extra_words;
+                }
+                5 => {
+                    // Single-tag u64 array (`hi32` elements).
+                    let count = hi32 as usize;
+                    if wi + count > word_count {
+                        return Err(Error::BadLength);
+                    }
+                    wi += count;
+                }
+                _ => return Err(Error::BadVersion),
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1065,7 +1331,7 @@ mod tests {
         }
         assert_eq!(phase, BootPhase::Ready);
 
-        // GMCAPI header roundtrip
+        // GMCAPI header + frame + R620 GSP_INIT TLV roundtrip
         let mut gbuf = [0u8; GMCAPI_HEADER_BYTES];
         let g = GmcApiHeader::request(gmcapi_cmd::GSP_INIT, 0x40, 1, 0x100);
         g.encode(&mut gbuf).unwrap();
@@ -1073,6 +1339,58 @@ mod tests {
         assert_eq!(g2, g);
         assert!(!g2.is_response());
         assert_eq!(g2.command_id(), gmcapi_cmd::GSP_INIT);
+
+        let sys = GspSystemInfo {
+            gpu_phys_addr: 0x8000_0000,
+            gpu_phys_fb_addr: 0x38_2800_0000,
+            gpu_phys_inst_addr: 0x38_3000_0000,
+            nv_domain_bus_device_func: 0x0600,
+            max_user_va: 0x0000_7fff_ffff_0000,
+            pci_vendor_device_id: 0x2b85_10de,
+            pci_sub_id: 0x1761_19da,
+            pci_rev_id: 0xa1,
+            host_page_size: 0x1000,
+            ..GspSystemInfo::default()
+        };
+        let mut tlv = [0u8; 512];
+        let tlv_len = sys.encode_r620_gsp_init_tlv(&mut tlv).unwrap();
+        assert_eq!(tlv_len, 46 * 8);
+        let mut gframe = [0u8; 512];
+        let ghdr = GmcApiHeader::request(gmcapi_cmd::GSP_INIT, tlv_len as u32, 0, 0xc000);
+        let (gtotal, gpages) = pack_gmcapi_620(&mut gframe, &ghdr, &tlv[..tlv_len]).unwrap();
+        assert_eq!(gpages, 1);
+        let (nvdm_t, raw_g) = unpack_raw_620(&gframe[..gtotal], false).unwrap();
+        assert_eq!(nvdm_t, NVDM_TYPE_GMCAPI);
+        assert_eq!(GmcApiHeader::decode(raw_g).unwrap(), ghdr);
+        assert_eq!(&raw_g[GMCAPI_HEADER_BYTES..], &tlv[..tlv_len]);
+
+        // R620 GMCAPI_CMD_GSP_INIT response TLV decode (tag 0x2000 gpuName + 0x1010/0x1020/0x1021 + 0x0ff0..0x0ff2)
+        let resp_words: [u64; 12] = [
+            0x0000_0018_3000_2000,
+            u64::from_le_bytes(*b"NVIDIA G"),
+            u64::from_le_bytes(*b"eForce R"),
+            u64::from_le_bytes(*b"TX 5090\0"),
+            0x0000_0001_2000_1010,
+            0x0000_0007_f5f0_0000,
+            0x0000_0002_2000_1020,
+            0x0000_0007_f000_0000,
+            0x0000_0007_f010_0000,
+            0x0000_0003_1000_0ff0,
+            (0xc1d0_0002u64 << 32) | 0xc1d0_0001u64,
+            0xc1d0_0003u64,
+        ];
+        let mut resp_bytes = [0u8; 96];
+        for (i, w) in resp_words.iter().enumerate() {
+            resp_bytes[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let info = GspStaticConfigInfo::decode_r620_gsp_init_tlv(&resp_bytes).unwrap();
+        assert_eq!(&info.gpu_name[..24], b"NVIDIA GeForce RTX 5090\0");
+        assert_eq!(info.fb_length, 0x0000_0007_f5f0_0000);
+        assert_eq!(info.bar1_pde_base, 0x0000_0007_f000_0000);
+        assert_eq!(info.bar2_pde_base, 0x0000_0007_f010_0000);
+        assert_eq!(info.internal_client, 0xc1d0_0001);
+        assert_eq!(info.internal_device, 0xc1d0_0002);
+        assert_eq!(info.internal_subdevice, 0xc1d0_0003);
 
         // Doorbell register offsets
         assert_eq!(cmdq_head_reg(0), Some(0x0011_0c00));

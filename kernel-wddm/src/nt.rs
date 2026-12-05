@@ -40,7 +40,24 @@ pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
 pub const IRP_MJ_CREATE: u8 = 0x00;
 pub const IRP_MJ_CLOSE: u8 = 0x02;
 pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0E;
+pub const IRP_MJ_PNP: u8 = 0x1B;
 pub const IRP_MJ_COUNT: usize = 28;
+
+pub const IRP_MN_QUERY_INTERFACE: u8 = 0x08;
+
+pub const SL_INVOKE_ON_CANCEL: u8 = 0x20;
+pub const SL_INVOKE_ON_SUCCESS: u8 = 0x40;
+pub const SL_INVOKE_ON_ERROR: u8 = 0x80;
+
+pub const STATUS_PENDING: NtStatusRaw = 0x0000_0103;
+pub const STATUS_MORE_PROCESSING_REQUIRED: NtStatusRaw = 0xC000_0016u32 as NtStatusRaw;
+pub const STATUS_NOT_SUPPORTED_RAW: NtStatusRaw = 0xC000_00BBu32 as NtStatusRaw;
+
+/// `GUID_DEVICE_RESET_INTERFACE_STANDARD` (`{649fdf26-3bc0-4813-ad24-7e0c1eda3fa3}`, WDK `wdmguid.h`,
+/// verified present in Windows 11 `pci.sys`).
+pub const GUID_DEVICE_RESET_INTERFACE_STANDARD: [u8; 16] = [
+    0x26, 0xdf, 0x9f, 0x64, 0xc0, 0x3b, 0x13, 0x48, 0xad, 0x24, 0x7e, 0x0c, 0x1e, 0xda, 0x3f, 0xa3,
+];
 
 pub const IO_NO_INCREMENT: i8 = 0;
 
@@ -122,17 +139,25 @@ pub struct DriverObject {
     pub major_function: [Option<DriverDispatchFn>; IRP_MJ_COUNT],
 }
 
-/// Windows x64 `DEVICE_OBJECT` subset with exact `DeviceType` at `+0x48`
-/// (verified in `nvlddmkm.sys` `0x141996c96`).
+/// Windows x64 `DEVICE_OBJECT` subset with exact `Flags` (`+0x30`), `DeviceType` (`+0x48`),
+/// and `StackSize` (`+0x4C`) (verified against WDK `wdm.h` lines 33171–33185 and `nvlddmkm.sys` `0x141996c96`).
+pub const DO_DEVICE_INITIALIZING: u32 = 0x0000_0080;
+
 #[repr(C)]
 pub struct DeviceObject {
-    pub _header_00_48: [u8; 0x48],
+    pub _header_00_30: [u8; 0x30],
+    pub flags: u32,
+    pub _mid_34_48: [u8; 0x14],
     pub device_type: u32,
-    pub _tail: [u8; 4],
+    pub stack_size: i8,
+    pub _tail: [u8; 3],
 }
 
-/// Windows x64 `IO_STACK_LOCATION` subset for `IRP_MJ_DEVICE_CONTROL`
-/// (verified in `nvlddmkm.sys` `0x141997f0b` / `0x141997f24`).
+/// NT `PIO_COMPLETION_ROUTINE` signature.
+pub type IoCompletionFn =
+    unsafe extern "system" fn(*mut DeviceObject, *mut Irp, Pvoid) -> NtStatusRaw;
+
+/// Windows x64 `IO_STACK_LOCATION` (`0x48` bytes, WDK `wdm.h` line 34670) for `IRP_MJ_DEVICE_CONTROL`.
 #[repr(C)]
 pub struct IoStackLocation {
     pub major_function: u8,
@@ -146,6 +171,69 @@ pub struct IoStackLocation {
     pub _pad2: u32,
     pub io_control_code: u32,
     pub _pad3: u32,
+    pub _param4: u64,
+    pub device_object: *mut DeviceObject,
+    pub file_object: *mut FileObject,
+    pub completion_routine: Option<IoCompletionFn>,
+    pub context: Pvoid,
+}
+
+/// Windows x64 `IO_STACK_LOCATION` (`0x48` bytes) overlay for `IRP_MJ_PNP` / `IRP_MN_QUERY_INTERFACE`.
+#[repr(C)]
+pub struct IoStackLocationQueryInterface {
+    pub major_function: u8,
+    pub minor_function: u8,
+    pub flags: u8,
+    pub control: u8,
+    pub _pad0: u32,
+    pub interface_type: *const [u8; 16],
+    pub size: u16,
+    pub version: u16,
+    pub _pad1: u32,
+    pub interface: Pvoid,
+    pub interface_specific_data: Pvoid,
+    pub device_object: *mut DeviceObject,
+    pub file_object: *mut FileObject,
+    pub completion_routine: Option<IoCompletionFn>,
+    pub context: Pvoid,
+}
+
+/// WDK `DEVICE_BUS_SPECIFIC_RESET_INFO` (`wdm.h` line 40451, `24` bytes on x64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DeviceBusSpecificResetInfo {
+    pub bus_type_guid: [u8; 16],
+    pub reset_type_supported: u64,
+}
+
+/// WDK `DEVICE_RESET_INTERFACE_STANDARD` Version 2 (`wdm.h` line 40529, `72` bytes on x64).
+#[repr(C)]
+pub struct DeviceResetInterfaceStandardV2 {
+    pub size: u16,
+    pub version: u16,
+    pub _pad0: u32,
+    pub context: Pvoid,
+    pub interface_reference: Option<unsafe extern "system" fn(Pvoid)>,
+    pub interface_dereference: Option<unsafe extern "system" fn(Pvoid)>,
+    pub device_reset: Option<unsafe extern "system" fn(Pvoid, u32, u32, Pvoid) -> NtStatusRaw>,
+    pub supported_reset_types: u32,
+    pub _pad1: u32,
+    pub reserved: Pvoid,
+    pub query_bus_specific_reset_info: Option<
+        unsafe extern "system" fn(Pvoid, *mut u32, *mut DeviceBusSpecificResetInfo) -> NtStatusRaw,
+    >,
+    pub device_bus_specific_reset: Option<
+        unsafe extern "system" fn(Pvoid, *const [u8; 16], u64, *mut u64, Pvoid) -> NtStatusRaw,
+    >,
+}
+
+/// WDK `FUNCTION_LEVEL_DEVICE_RESET_PARAMETERS` (`wdm.h` line 40429, `24` bytes on x64).
+#[repr(C)]
+pub struct FunctionLevelDeviceResetParameters {
+    pub size: u32,
+    pub _pad: u32,
+    pub device_reset_completion: Option<unsafe extern "system" fn(NtStatusRaw, Pvoid)>,
+    pub completion_context: Pvoid,
 }
 
 /// Windows x64 `IRP` subset with exact `SystemBuffer` (`+0x18`), `IoStatus` (`+0x30`),
@@ -162,11 +250,22 @@ pub struct Irp {
 
 const _: () = {
     assert!(offset_of!(DriverObject, major_function) == 0x70);
+    assert!(offset_of!(DeviceObject, flags) == 0x30);
     assert!(offset_of!(DeviceObject, device_type) == 0x48);
+    assert!(offset_of!(DeviceObject, stack_size) == 0x4C);
+    assert!(core::mem::size_of::<IoStackLocation>() == 0x48);
+    assert!(core::mem::size_of::<IoStackLocationQueryInterface>() == 0x48);
     assert!(offset_of!(IoStackLocation, major_function) == 0x00);
     assert!(offset_of!(IoStackLocation, output_buffer_length) == 0x08);
     assert!(offset_of!(IoStackLocation, input_buffer_length) == 0x10);
     assert!(offset_of!(IoStackLocation, io_control_code) == 0x18);
+    assert!(offset_of!(IoStackLocation, completion_routine) == 0x38);
+    assert!(offset_of!(IoStackLocationQueryInterface, interface_type) == 0x08);
+    assert!(offset_of!(IoStackLocationQueryInterface, interface) == 0x18);
+    assert!(offset_of!(IoStackLocationQueryInterface, completion_routine) == 0x38);
+    assert!(core::mem::size_of::<DeviceBusSpecificResetInfo>() == 0x18);
+    assert!(core::mem::size_of::<DeviceResetInterfaceStandardV2>() == 0x48);
+    assert!(core::mem::size_of::<FunctionLevelDeviceResetParameters>() == 0x18);
     assert!(offset_of!(Irp, system_buffer) == 0x18);
     assert!(offset_of!(Irp, io_status) == 0x30);
     assert!(offset_of!(Irp, current_stack_location) == 0xB8);
@@ -268,6 +367,8 @@ unsafe extern "system" {
         io_status_block: *mut IoStatusBlock,
     ) -> *mut Irp;
 
+    pub fn IoAllocateIrp(stack_size: i8, charge_quota: u8) -> *mut Irp;
+    pub fn IoFreeIrp(irp: *mut Irp);
     pub fn IofCallDriver(device_object: *mut DeviceObject, irp: *mut Irp) -> NtStatusRaw;
     pub fn IofCompleteRequest(irp: *mut Irp, priority_boost: i8);
     pub fn ObfDereferenceObject(object: Pvoid);
@@ -299,6 +400,7 @@ unsafe extern "system" {
     pub fn KeGetCurrentIrql() -> Kirql;
 
     pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
+    pub fn KeSetEvent(event: *mut KEvent, increment: i32, wait: u8) -> i32;
     pub fn KeWaitForSingleObject(
         object: Pvoid,
         wait_reason: u32,

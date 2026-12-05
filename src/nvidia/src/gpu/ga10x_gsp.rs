@@ -57,12 +57,13 @@ pub const fn main_ctx_buffer_size(base_size: u32, max_subctx: u32, per_subctx_he
     }
 }
 
-/// Packed `LIBOS_MEMORY_REGION_INIT_ARGUMENTS` table (up to 6 entries: `LOGINIT`, `LOGINTR`,
-/// `LOGRM`, `CMDQ`, `MSGQ`, `RMARGS`) matching GSP-RM LibOS3 handoff layout.
+/// Packed `LIBOS_MEMORY_REGION_INIT_ARGUMENTS` table (up to 12 entries covering R620's 10 regions:
+/// `LOGINIT`, `LOGINTR`, `LOGRM`, `LOGMNOC`, `LOGDBG`, `LOGROOT`, `LOGRMON`, `LOGKRNL`, `RMARGS`,
+/// `OOMRPT`) matching live `621.01` GSP-RM LibOS3 handoff layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LibosInitArgsTable {
     pub count: usize,
-    pub entries: [LibosMemoryRegionInitArgument; 6],
+    pub entries: [LibosMemoryRegionInitArgument; 12],
 }
 
 impl LibosInitArgsTable {
@@ -77,7 +78,7 @@ impl LibosInitArgsTable {
         };
         Self {
             count: 0,
-            entries: [z; 6],
+            entries: [z; 12],
         }
     }
 
@@ -230,6 +231,65 @@ pub fn build_libos3_rmargs_r620(
     table
 }
 
+/// Full 10-region R620 (`621.01`) LibOS3 init-args physical addresses verified live on RTX 5090 `[H]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibosR620InitArgs {
+    pub log_init_pa: u64,
+    pub log_intr_pa: u64,
+    pub log_rm_pa: u64,
+    pub log_mnoc_pa: u64,
+    pub log_dbg_pa: u64,
+    pub log_root_pa: u64,
+    pub log_rmon_pa: u64,
+    pub log_krnl_pa: u64,
+    pub rmargs_pa: u64,
+    pub oom_report_pa: u64,
+    pub log_size: u64,
+    pub small_log_size: u64,
+    pub oom_report_size: u64,
+}
+
+/// Writes the exact 10-entry (`0x140`-byte) R620 (`621.01`) `LibosInitArgs` table directly into
+/// `out` without staging a large table on the kernel stack.
+pub fn write_libos3_rmargs_r620_full(
+    out: &mut [u8],
+    a: &LibosR620InitArgs,
+) -> Result<usize, LayoutError> {
+    let entries: [([u8; 8], u64, u64); 10] = [
+        (*b"LOGINIT\0", a.log_init_pa, a.log_size),
+        (*b"LOGINTR\0", a.log_intr_pa, a.log_size),
+        (*b"LOGRM\0\0\0", a.log_rm_pa, a.log_size),
+        (*b"LOGMNOC\0", a.log_mnoc_pa, a.log_size),
+        (*b"LOGDBG\0\0", a.log_dbg_pa, a.log_size),
+        (*b"LOGROOT\0", a.log_root_pa, a.small_log_size),
+        (*b"LOGRMON\0", a.log_rmon_pa, a.small_log_size),
+        (*b"LOGKRNL\0", a.log_krnl_pa, a.log_size),
+        (*b"RMARGS\0\0", a.rmargs_pa, GSP_PAGE),
+        (*b"OOMRPT\0\0", a.oom_report_pa, a.oom_report_size),
+    ];
+    let total = entries.len() * 32;
+    if out.len() < total {
+        return Err(LayoutError::Truncated);
+    }
+    for (i, &(tag, pa, size)) in entries.iter().enumerate() {
+        let e = LibosMemoryRegionInitArgument::new(
+            tag,
+            pa,
+            size,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        );
+        let base = i * 32;
+        out[base..base + 8].copy_from_slice(&e.id8.to_le_bytes());
+        out[base + 8..base + 16].copy_from_slice(&e.pa.to_le_bytes());
+        out[base + 16..base + 24].copy_from_slice(&e.size.to_le_bytes());
+        out[base + 24] = e.kind;
+        out[base + 25] = e.loc;
+        out[base + 26..base + 32].copy_from_slice(&e.reserved);
+    }
+    Ok(total)
+}
+
 /// Populates a LibOS3 log buffer header: first u64 is the put pointer (0), followed by the
 /// 4 KiB page physical addresses of the log buffer itself (`write_log_ptes`).
 pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> Result<(), LayoutError> {
@@ -306,7 +366,7 @@ impl Queues {
         self.msgq + GSP_PAGE + (index as u64) * GSP_PAGE
     }
 
-    /// Writes the `shm` PTE array and `cmdq` `msgqTxHeader` into the head of `shm`.
+    /// Writes the `shm` PTE array and `cmdq` `msgqTxHeader` into the head of `shm` (R580 V0 layout).
     pub fn write_headers(&self, shm: &mut [u8], dma: u64) -> Result<(), LayoutError> {
         let need = (self.cmdq + GSP_PAGE) as usize;
         if shm.len() < need || (dma & 0xfff) != 0 {
@@ -325,6 +385,29 @@ impl Queues {
         shm[tx + 20..tx + 24].copy_from_slice(&1u32.to_le_bytes()); // flags
         shm[tx + 24..tx + 28].copy_from_slice(&(MSGQ_TX_HEADER_BYTES as u32).to_le_bytes()); // rxHdrOff
         shm[tx + 28..tx + 32].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // entryOff
+        Ok(())
+    }
+
+    /// Writes the `shm` PTE array and R620 (`621.01` `msgqTxCreate` `0x14095bf90`) Version 2
+    /// `cmdq` `msgqTxHeader` (`version=2, size, msgSize, msgCount, entryOff=0x1000`) into `shm`.
+    /// Under R620 Version 2, head/tail pointers are monotonic `u32` BAR0 MMIO registers
+    /// (`NV_PGSP_QUEUE_HEAD/TAIL`, verified in `621.01` `0x140284780` & live RTX 5090 `[H]`).
+    pub fn write_headers_r620(&self, shm: &mut [u8], dma: u64) -> Result<(), LayoutError> {
+        let need = (self.cmdq + GSP_PAGE) as usize;
+        if shm.len() < need || (dma & 0xfff) != 0 {
+            return Err(LayoutError::Truncated);
+        }
+        for i in 0..self.ptes {
+            let off = (i * 8) as usize;
+            shm[off..off + 8].copy_from_slice(&(dma + i * GSP_PAGE).to_le_bytes());
+        }
+        let tx = self.cmdq as usize;
+        shm[tx..tx + 32].fill(0);
+        shm[tx..tx + 4].copy_from_slice(&2u32.to_le_bytes()); // version = 2
+        shm[tx + 4..tx + 8].copy_from_slice(&(self.queue_bytes as u32).to_le_bytes()); // size
+        shm[tx + 8..tx + 12].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // msgSize
+        shm[tx + 12..tx + 16].copy_from_slice(&self.count.to_le_bytes()); // msgCount
+        shm[tx + 16..tx + 20].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // entryOff
         Ok(())
     }
 
@@ -366,6 +449,31 @@ impl Queues {
         page[0x3c..0x40].copy_from_slice(&4u32.to_le_bytes());
         page[0x40..0x44].copy_from_slice(&12u32.to_le_bytes());
         page[0x44..0x48].copy_from_slice(&(self.ptes as u32).to_le_bytes());
+        Ok(())
+    }
+
+    /// Writes the R620 (`621.01`) `GSP_ARGUMENTS_CACHED` (`0xc8` B) including the mandatory
+    /// `init.elf` 4 KiB shared page at `+0x88/+0x90` (`0x1401b7247`, verified required at
+    /// `init.elf` `0x010027a6`) and optional `ucodes_ga10x.bin` Radix3 archive at `+0x98/+0xa0`
+    /// (`0x1401b1335`).
+    pub fn write_rm_args_r620_ext(
+        &self,
+        page: &mut [u8],
+        shm_dma: u64,
+        shared_page_pa: u64,
+        shared_page_size: u64,
+        ucodes_radix3_pa: u64,
+        ucodes_size: u64,
+    ) -> Result<(), LayoutError> {
+        self.write_rm_args_r620(page, shm_dma)?;
+        if shared_page_pa != 0 && shared_page_size != 0 {
+            page[0x88..0x90].copy_from_slice(&shared_page_pa.to_le_bytes());
+            page[0x90..0x98].copy_from_slice(&shared_page_size.to_le_bytes());
+        }
+        if ucodes_radix3_pa != 0 && ucodes_size != 0 {
+            page[0x98..0xa0].copy_from_slice(&ucodes_radix3_pa.to_le_bytes());
+            page[0xa0..0xa8].copy_from_slice(&ucodes_size.to_le_bytes());
+        }
         Ok(())
     }
 }
@@ -469,5 +577,107 @@ mod tests {
             crate::gpu::gsp_boot::encode_libos_id8(b"LOGINIT")
         );
         assert_eq!(u64::from_le_bytes(raw[8..16].try_into().unwrap()), 0x1000);
+
+        let full = LibosR620InitArgs {
+            log_init_pa: 0x1_0000,
+            log_intr_pa: 0x2_0000,
+            log_rm_pa: 0x3_0000,
+            log_mnoc_pa: 0x4_0000,
+            log_dbg_pa: 0x5_0000,
+            log_root_pa: 0x6_0000,
+            log_rmon_pa: 0x7_0000,
+            log_krnl_pa: 0x8_0000,
+            rmargs_pa: 0x9_0000,
+            oom_report_pa: 0xa_0000,
+            log_size: LIBOS_LOG_BYTES,
+            small_log_size: GSP_PAGE,
+            oom_report_size: 0x4000,
+        };
+        let mut full_raw = [0u8; 0x200];
+        assert_eq!(
+            write_libos3_rmargs_r620_full(&mut full_raw, &full),
+            Ok(0x140)
+        );
+        // Verify exact stock 621.01 id8 ordering (LOGMNOC @ +0x60, LOGKRNL @ +0xe0, RMARGS @ +0x100, OOMRPT @ +0x120)
+        assert_eq!(
+            u64::from_le_bytes(full_raw[0x60..0x68].try_into().unwrap()),
+            0x004c_4f47_4d4e_4f43
+        );
+        assert_eq!(
+            u64::from_le_bytes(full_raw[0xe0..0xe8].try_into().unwrap()),
+            0x004c_4f47_4b52_4e4c
+        );
+        assert_eq!(
+            u64::from_le_bytes(full_raw[0x100..0x108].try_into().unwrap()),
+            0x0000_524d_4152_4753
+        );
+        assert_eq!(
+            u64::from_le_bytes(full_raw[0x120..0x128].try_into().unwrap()),
+            0x0000_4f4f_4d52_5054
+        );
+
+        let q = Queues::new(0x4_0000);
+        let mut shm_v2 = [0u8; 0x2000];
+        q.write_headers_r620(&mut shm_v2, 0x4_7317_f000).unwrap();
+        let tx = q.cmdq as usize;
+        assert_eq!(
+            u32::from_le_bytes(shm_v2[tx..tx + 4].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm_v2[tx + 4..tx + 8].try_into().unwrap()),
+            0x4_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm_v2[tx + 8..tx + 12].try_into().unwrap()),
+            0x1000
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm_v2[tx + 12..tx + 16].try_into().unwrap()),
+            0x3f
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm_v2[tx + 16..tx + 20].try_into().unwrap()),
+            0x1000
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm_v2[tx + 20..tx + 24].try_into().unwrap()),
+            0
+        );
+
+        let mut rmargs = [0u8; 0x100];
+        q.write_rm_args_r620_ext(
+            &mut rmargs,
+            0x4_7a17_f000,
+            0x4_7fec_d000,
+            0x1000,
+            0x3_00bb_7000,
+            0x0358_7400,
+        )
+        .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x00..0x08].try_into().unwrap()),
+            0x0000_00c8_2050_5347
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x18..0x20].try_into().unwrap()),
+            0x4_7a17_f000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x88..0x90].try_into().unwrap()),
+            0x4_7fec_d000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x90..0x98].try_into().unwrap()),
+            0x1000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x98..0xa0].try_into().unwrap()),
+            0x3_00bb_7000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0xa0..0xa8].try_into().unwrap()),
+            0x0358_7400
+        );
     }
 }

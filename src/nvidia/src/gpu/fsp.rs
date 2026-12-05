@@ -29,10 +29,17 @@ const EMEMC_AINCR: u32 = 1 << 25;
 pub const FBHUB0_FLUSH_SYSMEM_LO: u32 = 0x008a_1d58;
 pub const FBHUB0_FLUSH_SYSMEM_HI: u32 = 0x008a_1d5c;
 
+/// `NV_PBUS_SW_SCRATCH(61..63)` FRTS sysmem handoff registers (`621.01` `0x140bb6040`).
+pub const NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_LO: u32 = 0x0000_14f4;
+pub const NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_HI: u32 = 0x0000_14f8;
+pub const NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE: u32 = 0x0000_14fc;
+
 pub const FSP_CHANNEL_BYTES: usize = 1024;
-const MCTP_SINGLE_PACKET: u32 = 0xc000_0000;
+const MCTP_SINGLE_PACKET: u32 = 0xc000_0001;
 const NVDM_TYPE_COT: u8 = 0x14;
 const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
+pub const NVDM_TYPE_FSP_QUERY_CAPS: u8 = 0x16;
+pub const NVDM_TYPE_FSP_R620_INIT: u8 = 0x20;
 
 const COT_BYTES: usize = 860;
 pub const COT_PACKET_BYTES: usize = 8 + COT_BYTES;
@@ -146,6 +153,34 @@ pub fn parse_fmc(elf: &[u8]) -> Result<Fmc<'_>, FspError> {
     Ok(fmc)
 }
 
+/// Writes a 12-byte single-packet FSP NVDM command with a 1-byte payload (`621.01` `0x140bb5bc0` / `0x140bb6130`).
+pub fn write_nvdm_byte_packet(
+    out: &mut [u8],
+    nvdm_type: u8,
+    payload: u8,
+) -> Result<usize, FspError> {
+    if out.len() < 12 {
+        return Err(FspError::Truncated);
+    }
+    let pkt = &mut out[..12];
+    pkt.fill(0);
+    pkt[0..4].copy_from_slice(&MCTP_SINGLE_PACKET.to_le_bytes());
+    pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    pkt[8] = payload;
+    Ok(12)
+}
+
+/// Programs `NV_PBUS_SW_SCRATCH(61..63)` with the 1 MiB FRTS sysmem buffer (`621.01` `0x140bb6040`).
+pub fn program_frts_sysmem_scratch(io: &mut impl MmioAccess, frts_sysmem_pa: u64, size_bytes: u32) {
+    let size_pages_valid = ((size_bytes >> 12) & 0xffff) | (1 << 16);
+    io.write32(NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_LO, frts_sysmem_pa as u32);
+    io.write32(
+        NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_HI,
+        (frts_sysmem_pa >> 32) as u32,
+    );
+    io.write32(NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE, size_pages_valid);
+}
+
 /// Writes the 868-byte single-packet `NVDM_TYPE_COT` Chain-of-Trust message for GB20x FSP.
 pub fn write_cot_packet(
     out: &mut [u8],
@@ -153,6 +188,18 @@ pub fn write_cot_packet(
     fmc_dma: u64,
     args_dma: u64,
     frts_from_fb_end: u64,
+) -> Result<(), FspError> {
+    write_cot_packet_with_frts_sysmem(out, fmc, fmc_dma, args_dma, frts_from_fb_end, 0)
+}
+
+/// Writes the 868-byte `NVDM_TYPE_COT` message with optional FRTS sysmem buffer (`621.01` `0x140bb452b`).
+pub fn write_cot_packet_with_frts_sysmem(
+    out: &mut [u8],
+    fmc: &Fmc<'_>,
+    fmc_dma: u64,
+    args_dma: u64,
+    frts_from_fb_end: u64,
+    frts_sysmem_pa: u64,
 ) -> Result<(), FspError> {
     if out.len() < COT_PACKET_BYTES {
         return Err(FspError::Truncated);
@@ -166,10 +213,14 @@ pub fn write_cot_packet(
     p[0..4].copy_from_slice(&(COT_VERSION | ((COT_BYTES as u32) << 16)).to_le_bytes());
     p[4..12].copy_from_slice(&fmc_dma.to_le_bytes());
     // GB202 (`621.01` `0x140bb452b..0x140bb4619` `kfspCreateAndPopulateCotPayload_GB202`):
-    // - `+0x0c` (`u64`): `frtsSysmemOffset` (0 when FRTS resides in vidmem)
-    // - `+0x14` (`u32`): `frtsSysmemSize` (MUST be 0 when `frtsSysmemOffset == 0`)
+    // - `+0x0c` (`u64`): `frtsSysmemOffset`
+    // - `+0x14` (`u32`): `frtsSysmemSize` (`0x10_0000` when `frtsSysmemOffset != 0`)
     // - `+0x18` (`u64`): `frtsVidmemOffset` (distance from FB end, 128 KiB aligned)
     // - `+0x20` (`u32`): `frtsVidmemSize` (`0x10_0000` = 1 MiB)
+    if frts_sysmem_pa != 0 {
+        p[12..20].copy_from_slice(&frts_sysmem_pa.to_le_bytes());
+        p[20..24].copy_from_slice(&FRTS_BYTES.to_le_bytes());
+    }
     if frts_from_fb_end != 0 {
         p[24..32].copy_from_slice(&frts_from_fb_end.to_le_bytes());
         p[32..36].copy_from_slice(&FRTS_BYTES.to_le_bytes());
@@ -206,7 +257,7 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
 /// - `+0x44`: `bootGspRmParams.size = 0x100` (`sizeof(GspFwWprMeta)`)
 /// - `+0x48`: `bootGspRmParams.addr = wpr_meta_dma`
 /// - `+0x5c`: `u8 bIsGspRmBoot = 1`
-/// - `+0x80`: `gspRmParams.target = 1` (`DMA_TARGET_COHERENT_SYSTEM`)
+/// - `+0x80`: `gspRmParams.target = 2` (live-verified against `621.01` on RTX 5090 `[H]`)
 /// - `+0x88`: `gspRmParams.bootArgsOffset = libos_dma`
 pub fn write_fmc_args_r620(
     out: &mut [u8],
@@ -224,7 +275,7 @@ pub fn write_fmc_args_r620(
     dst[0x44..0x48].copy_from_slice(&256u32.to_le_bytes());
     dst[0x48..0x50].copy_from_slice(&wpr_meta_dma.to_le_bytes());
     dst[0x5c] = 1;
-    dst[0x80..0x84].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
+    dst[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
     dst[0x88..0x90].copy_from_slice(&libos_dma.to_le_bytes());
     Ok(())
 }

@@ -1,6 +1,7 @@
 # Rust / Cargo
 /target/
 /kernel-wddm/target/
+/tools/live_wire_probe/target/
 **/*.rs.bk
 
 # Windows Driver Kit (WDK) / PE-COFF build outputs
