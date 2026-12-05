@@ -12,14 +12,19 @@ use crate::gpu::gsp_transport::{
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
-    KmdCudaSyncObj, KmdDriverVersion, KmdNvmlTelemetry, KmdNvmlUtilization, NativeEscapeOp,
-    NvAdminIoctlHeader, NvlEscapeHeader, QueryGpuMmuCaps, RmAlloc21, RmAllocContextDma2,
-    RmAllocInlineHeader, RmAllocMemory64, RmBindContextDma, RmConfigGet, RmControlInlineHeader,
-    RmDupObject, RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare, RmUnmapMemoryDma,
-    RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE,
-    NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_COMPACT_SIZE,
-    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_GPU_COUNT, UMDRIVERPRIVATE_OFF_GPU_IDS,
-    UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
+    KmdCudaSyncObj, KmdNvmlTelemetry, KmdNvmlUtilization, KmdVramMemoryInfo, NativeEscapeOp,
+    NvAdminEnumAdapters, NvAdminIoctlHeader, NvlEscapeHeader, QueryGpuMmuCaps, RmAlloc21,
+    RmAllocContextDma2, RmAllocInlineHeader, RmAllocMemory64, RmBindContextDma, RmConfigGet,
+    RmControlInlineHeader, RmDupObject, RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare,
+    RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+    NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
+    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID,
+    UMDRIVERPRIVATE_OFF_BOARD_ID_A, UMDRIVERPRIVATE_OFF_BOARD_ID_B,
+    UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
+    UMDRIVERPRIVATE_OFF_GPU_COUNT_621, UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
+    UMDRIVERPRIVATE_OFF_PCI_REV_ID, UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID,
+    UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID, UMDRIVERPRIVATE_OFF_STATUS, UMDRIVERPRIVATE_SIZE_582,
+    UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{NvStatus, RmAlloc, RmControl, RmFree, Wire, DRIVER_VERSION};
 
@@ -253,20 +258,22 @@ impl RmServer {
         if payload.len() != KmdAdapterInfo::SIZE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        // Live-verified [O] on RTX 5090 stock 621.01:
+        // +0x00 = decimal driver version (e.g. 62147 = 621.47 * 100)
+        // +0x10 = ASCII branch string ("r620_97-3\0")
+        // +0x50 = ASCII product name ("NVIDIA GeForce RTX 5090\0")
         payload.fill(0);
-        // flags = 1 (valid NVIDIA adapter), adapter_id = 1
-        payload[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-        payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
-        let (chip_id, arch_id) = match identity {
-            Some(id) => (id.boot_id.chip_id, id.arch_family as u32),
-            None => (0x1b2, 0x1b),
+        payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
+        const BRANCH: &[u8] = b"r620_97-3\0";
+        payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
+        let name: &[u8] = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
+            _ => b"NVIDIA GeForce RTX 5090\0",
         };
-        payload[0x08..0x0c].copy_from_slice(&chip_id.to_le_bytes());
-        payload[0x0c..0x10].copy_from_slice(&arch_id.to_le_bytes());
-        payload[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
-        payload[0x14..0x18].copy_from_slice(&0x0100u32.to_le_bytes());
-        let n = DRIVER_VERSION.len().min(32);
-        payload[0x18..0x18 + n].copy_from_slice(&DRIVER_VERSION[..n]);
+        let n = name.len().min(64);
+        payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
     }
 
@@ -532,18 +539,25 @@ impl RmServer {
     ) -> Result<(), NvStatus> {
         let chip_id = identity.map_or(0x1b2, |id| id.boot_id.chip_id);
         match escape_id {
-            esc_id::KMD_GET_DRIVER_VERSION => {
-                if payload.len() < KmdDriverVersion::SIZE {
+            esc_id::KMD_GET_VRAM_MEMORY_INFO => {
+                if payload.len() < KmdVramMemoryInfo::SIZE {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                let ver = KmdDriverVersion {
-                    branch_major: 621,
-                    branch_minor: 47,
-                    wddm_version: 0x3300,
-                    flags: 1,
-                    driver_string: *b"621.47\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+                // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
+                let total_kb = (self.vram_total >> 10) as u32;
+                let reserved_kb = 420u32 * 1024;
+                let usable_kb = total_kb.saturating_sub(reserved_kb);
+                let used_kb = (self.vram_used >> 10) as u32;
+                let free_kb = usable_kb.saturating_sub(used_kb);
+                let mem = KmdVramMemoryInfo {
+                    total_vram_kb: total_kb,
+                    usable_vram_kb: usable_kb,
+                    free_vram_kb: free_kb,
+                    reserved0: 0,
+                    shared_sysmem_kb: 8 * 1024 * 1024, // 8 GiB baseline shared sysmem
+                    reserved1: [0; 4],
                 };
-                ver.encode(&mut payload[..KmdDriverVersion::SIZE])
+                mem.encode(&mut payload[..KmdVramMemoryInfo::SIZE])
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)
             }
             esc_id::KMD_QUERY_FEATURE_MASK => {
@@ -831,6 +845,29 @@ impl RmServer {
         Ok(total_size)
     }
 
+    /// Dispatches `\\.\NvAdminDevice` `DeviceIoControl(0x08DE0004)` (`IOCTL_NV_ADMIN_ENUM_ADAPTERS`,
+    /// `0x88` B) observed live `[O]` on RTX 5090 stock `621.01`:
+    /// - `mode == 1` (WDDM): returns `adapter_count = 1`, `adapter_ids[0] = 0x0100`
+    /// - `mode == 2` (TCC): returns `adapter_count = 0`
+    #[inline(never)]
+    pub fn dispatch_admin_enum_adapters(&self, buf: &mut [u8]) -> Result<usize, NvStatus> {
+        if buf.len() < NvAdminEnumAdapters::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut req = NvAdminEnumAdapters::decode(&buf[..NvAdminEnumAdapters::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        req.adapter_ids = [0; 32];
+        if req.mode == 1 {
+            req.adapter_count = 1;
+            req.adapter_ids[0] = 0x0100;
+        } else {
+            req.adapter_count = 0;
+        }
+        req.encode(&mut buf[..NvAdminEnumAdapters::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        Ok(NvAdminEnumAdapters::SIZE)
+    }
+
     /// Unwraps a `\\.\NvAdminDevice` `DeviceIoControl(0x08DE0008)` buffer (`12B prefix + NvlEscapeHeader + payload`).
     pub fn dispatch_admin_ioctl(
         &mut self,
@@ -862,8 +899,8 @@ impl Default for RmServer {
 }
 
 /// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer supporting BOTH
-/// R620 (`621.47`, `0xCDF8` B), R580 (`582.78`, `0xC115` B), and compact (`0x040D` B) UMDs
-/// (`nvwgf2umx.dll`, `nvoglv64.dll`, `nvd3dumx.dll`, `nvcuda64.dll`).
+/// R620 (`621.01`/`621.47`, `0xCDF8` B), R580 (`582.78`, `0xC115` B), and compact (`0x040D` B) UMDs
+/// (`nvwgf2umx.dll`, `nvoglv64.dll`, `nvd3dumx.dll`, `nvcuda64.dll`), aligned with live `[O]` `621.01`.
 pub fn fill_umdriver_private(
     identity: Option<ProbedIdentity>,
     adapter_id: u32,
@@ -877,6 +914,35 @@ pub fn fill_umdriver_private(
     if !valid_size {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+
+    let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
+        Some(id) => {
+            let dev = match id.arch_family {
+                crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
+                crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
+                crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
+                _ => 0x2b85u32,
+            };
+            (
+                id.boot_id.architecture,
+                id.boot_id.implementation,
+                (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
+                dev,
+            )
+        }
+        None => (0x1b0, 0x2, 0xa1, 0x2b85),
+    };
+
+    // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
+    if out.len() == UMDRIVERPRIVATE_COMPACT_SIZE {
+        out.fill(0);
+        out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+        out[0x34..0x38].copy_from_slice(&pci_dev_id.to_le_bytes());
+        out[0x38..0x3c].copy_from_slice(&arch_id.to_le_bytes());
+        out[0x3c..0x40].copy_from_slice(&impl_id.to_le_bytes());
+        return Ok(());
+    }
+
     let sig = u32::from_le_bytes(out[0x00..0x04].try_into().unwrap());
     let client_sig = u32::from_le_bytes(out[0x0C..0x10].try_into().unwrap());
     if sig != NVL_ESC_SIGNATURE || client_sig != NVL_ESC_CLIENT_SIGNATURE {
@@ -886,15 +952,41 @@ pub fn fill_umdriver_private(
     let out_len = out.len() as u32;
     out[0x04..0x08].copy_from_slice(&UMDRIVERPRIVATE_VERSION_1_4.to_le_bytes());
     out[0x08..0x0C].copy_from_slice(&out_len.to_le_bytes());
+    // Live-verified [O] 621.01 overwrites +0x0c from "NV**" to "NVKM" and writes status=1 at +0x10.
+    out[0x0C..0x10].copy_from_slice(&NVL_ESC_KMD_SIGNATURE.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_STATUS..UMDRIVERPRIVATE_OFF_STATUS + 4]
+        .copy_from_slice(&1u32.to_le_bytes());
 
     let chip_or_adapter = identity.map_or(adapter_id, |id| id.boot_id.chip_id);
     out[UMDRIVERPRIVATE_OFF_ADAPTER_ID..UMDRIVERPRIVATE_OFF_ADAPTER_ID + 4]
         .copy_from_slice(&chip_or_adapter.to_le_bytes());
-    if out.len() >= UMDRIVERPRIVATE_OFF_GPU_IDS + 4 {
+    out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
+        .copy_from_slice(&pci_dev_id.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
+        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
+        .copy_from_slice(&rev_id.to_le_bytes());
+    let ven_dev = (pci_dev_id << 16) | 0x10de;
+    out[UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID + 4]
+        .copy_from_slice(&ven_dev.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_ARCH_ID..UMDRIVERPRIVATE_OFF_ARCH_ID + 4]
+        .copy_from_slice(&arch_id.to_le_bytes());
+
+    if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         out[UMDRIVERPRIVATE_OFF_GPU_COUNT..UMDRIVERPRIVATE_OFF_GPU_COUNT + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_GPU_COUNT_621..UMDRIVERPRIVATE_OFF_GPU_COUNT_621 + 4]
             .copy_from_slice(&1u32.to_le_bytes());
         out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
             .copy_from_slice(&gpu_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_BOARD_ID_A..UMDRIVERPRIVATE_OFF_BOARD_ID_A + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_BOARD_ID_B..UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+    }
+    if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
+        out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
+            .copy_from_slice(&62147u32.to_le_bytes());
     }
     Ok(())
 }
@@ -922,13 +1014,13 @@ pub fn fill_gpu_mmu_caps(identity: Option<ProbedIdentity>, out: &mut [u8]) -> Re
 }
 
 /// Populates WDDM 2.7 / 3.0 / 3.2 extended capability structs (`HwSch`, `WorkGraphs`, `Paravirt`).
+/// Live-verified `[O]` on RTX 5090 stock `621.01`: `KMTQAITYPE_WDDM_2_7_CAPS` returns `0x0000_000b`.
 pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 4 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
-    // Advertise HwSch (bit 0) + MonitoredFence (bit 1) + GpuParavirtualization (bit 2)
-    out[0..4].copy_from_slice(&0x0000_0007u32.to_le_bytes());
+    out[0..4].copy_from_slice(&0x0000_000bu32.to_le_bytes());
     Ok(())
 }
 
@@ -1397,8 +1489,11 @@ mod tests {
             NVL_ESC_STATUS_SUCCESS
         );
         let kmd_info = KmdAdapterInfo::decode(&kmd_buf[0x30..0xc0]).unwrap();
-        assert_eq!(kmd_info.chip_id, 0x1b2);
-        assert_eq!(kmd_info.gpu_count, 1);
+        assert_eq!(kmd_info.driver_version_num, 62147);
+        assert!(kmd_info.branch_name.starts_with(b"r620_97-3\0"));
+        assert!(kmd_info
+            .adapter_name
+            .starts_with(b"NVIDIA GeForce RTX 5090\0"));
 
         // 2. 0x0500002a RM_ALLOC_INLINE for NV01_ROOT_CLIENT (0x4c B = 0x30 + 0x18 + 4)
         let mut alloc_inline = [0u8; 0x4c];
@@ -1997,13 +2092,15 @@ mod tests {
         };
 
         // --- Part 1: nvidia-smi -q / nvmlInit_v2 replay ---
-        let mut ver_pkt = [0u8; 0x54];
-        make_nvl_hdr(esc_id::KMD_GET_DRIVER_VERSION, 0x54)
-            .encode(&mut ver_pkt[..0x30])
+        let mut mem_pkt = [0u8; 0x54];
+        make_nvl_hdr(esc_id::KMD_GET_VRAM_MEMORY_INFO, 0x54)
+            .encode(&mut mem_pkt[..0x30])
             .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut ver_pkt).unwrap();
-        let ver = KmdDriverVersion::decode(&ver_pkt[0x30..0x54]).unwrap();
-        assert_eq!((ver.branch_major, ver.branch_minor), (621, 47));
+        srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
+        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+        assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
+        assert!(mem.usable_vram_kb < mem.total_vram_kb);
+        assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
 
         let mut tel_pkt = [0u8; 0x78];
         make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
@@ -2170,5 +2267,189 @@ mod tests {
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         fill_node_metadata(3, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 3); // VideoEncode
+    }
+
+    #[test]
+    fn wave14_live_rtx5090_621_wire_parity_regression() {
+        use controls::cmd;
+        let srv = RmServer::new();
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: BootId::decode(0, gb202_boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+
+        // 1. \\.\NvAdminDevice IOCTL 0x08DE0004 (WDDM mode=1 -> 1 adapter; TCC mode=2 -> 0)
+        let mut enum_buf = [0u8; NvAdminEnumAdapters::SIZE];
+        enum_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_admin_enum_adapters(&mut enum_buf).unwrap(),
+            0x88
+        );
+        let e1 = NvAdminEnumAdapters::decode(&enum_buf).unwrap();
+        assert_eq!(
+            (e1.mode, e1.adapter_count, e1.adapter_ids[0]),
+            (1, 1, 0x0100)
+        );
+
+        enum_buf.fill(0);
+        enum_buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+        srv.dispatch_admin_enum_adapters(&mut enum_buf).unwrap();
+        let e2 = NvAdminEnumAdapters::decode(&enum_buf).unwrap();
+        assert_eq!((e2.mode, e2.adapter_count), (2, 0));
+
+        // 2. UMDRIVERPRIVATE 0xCDF8 (NVKM signature, PCI IDs, board_id, drv ver) & 0x040D compact
+        let mut u621 = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        u621[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        u621[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
+        fill_umdriver_private(Some(gb202), 1, 0x0600, &mut u621).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(u621[0x0c..0x10].try_into().unwrap()),
+            NVL_ESC_KMD_SIGNATURE
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x30..0x34].try_into().unwrap()),
+            0x2b85
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x3c..0x40].try_into().unwrap()),
+            0x2b85_10de
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0xec..0xf0].try_into().unwrap()),
+            0x1b0
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x3e24..0x3e28].try_into().unwrap()),
+            0x0600
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0xbcc0..0xbcc4].try_into().unwrap()),
+            62147
+        );
+
+        let mut u40d = vec![0u8; UMDRIVERPRIVATE_COMPACT_SIZE];
+        fill_umdriver_private(Some(gb202), 1, 0x0600, &mut u40d).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(u40d[0x34..0x38].try_into().unwrap()),
+            0x2b85
+        );
+        assert_eq!(
+            u32::from_le_bytes(u40d[0x38..0x3c].try_into().unwrap()),
+            0x1b0
+        );
+        assert_eq!(
+            u32::from_le_bytes(u40d[0x3c..0x40].try_into().unwrap()),
+            0x2
+        );
+
+        // 3. Live-verified R620 RM control wire formats
+        let mut short_name = [0u8; 64];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING,
+                &mut short_name
+            ),
+            NvStatus::OK
+        );
+        assert!(short_name.starts_with(b"GB202-A\0"));
+
+        let mut arch = [0u8; 16];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO,
+                &mut arch
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(arch[0..4].try_into().unwrap()), 0x1b0);
+        assert_eq!(u32::from_le_bytes(arch[4..8].try_into().unwrap()), 0x2);
+        assert_eq!(u32::from_le_bytes(arch[8..12].try_into().unwrap()), 0xa1);
+        assert_eq!(u32::from_le_bytes(arch[12..16].try_into().unwrap()), 0x1);
+
+        let mut pci = [0u8; 16];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                &mut pci
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(pci[12..16].try_into().unwrap()), 0x2b85);
+
+        let mut bars = [0u8; 200];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO,
+                &mut bars
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(bars[0..4].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(bars[0x0c..0x10].try_into().unwrap()), 64);
+        assert_eq!(
+            u32::from_le_bytes(bars[0x24..0x28].try_into().unwrap()),
+            32768
+        );
+
+        let mut pstate = [0u8; 4];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
+                &mut pstate
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(pstate), 0x0000_0001); // Bitmask 1 << 0 (P0)
+
+        let mut gid = [0u8; 268];
+        gid[4..8].copy_from_slice(&1u32.to_le_bytes()); // ASCII format
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
+                &mut gid
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(gid[8..12].try_into().unwrap()), 41);
+        assert!(gid[0x0c..].starts_with(b"GPU-"));
+
+        let mut probed = [0u8; 384];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS,
+                &mut probed
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(probed[32 * 4..33 * 4].try_into().unwrap()),
+            u32::MAX
+        );
+
+        let mut idv2 = [0u8; 32];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+                &mut idv2
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(idv2[0x1c..0x20].try_into().unwrap()),
+            u32::MAX
+        );
     }
 }

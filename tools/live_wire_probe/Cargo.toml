@@ -1,0 +1,8 @@
+[package]
+name = "live-wire-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+nv-win-abi = { path = "../../src/common/abi" }

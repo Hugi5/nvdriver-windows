@@ -26,7 +26,7 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 | **Hopper** | `0x18` | GH100 (H100, H200) | GSP-RM (`gsp_ga10x.bin`) | V3 | *Offline WPR2 + GMMU V3 + NVLink `[V]`; live silicon pending* |
 | **Ada Lovelace** | `0x19` | AD102–AD107 (L4, L40/L40S, RTX 4060–4090, RTX 6000 Ada) | GSP-RM (`gsp_ga10x.bin`) | V2 | *Offline `ga10x_gsp` + `ada_tensor_unlock` `[V]`; live silicon pending* |
 | **Blackwell 1** | `0x1a` | GB100, GB102, GB10B (B100, B200, GB200) | GSP-RM (`gsp_ga10x.bin`) | V3 | *Offline WPR2 + FSP CoT + GMMU V3 `[V]`; live silicon pending* |
-| **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5050–5090, RTX PRO Blackwell) | GSP-RM (`620.x` / `580` compat) | V3 | *Primary target (`0x2b85` RTX 5090): full offline WDDM 3.3 + GSP-RM + CUDA/NVML/Display/UMD `[V]`; live VFIO VM bring-up is Wave 14–15* |
+| **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5050–5090, RTX PRO Blackwell) | GSP-RM (`620.x` / `580` compat) | V3 | *Primary target (`0x2b85` RTX 5090): Wave 14 live stock `621.01` wire contracts verified on VFIO silicon `[O]` + all 7 real-silicon deltas fixed `[V]`; live `nvdriver_wddm.sys` load is Wave 15* |
 | **Rubin** | `0x1c` | GR100 | GSP-RM (`620.x`) | V3 | *Offline chip decode + `.fwsignature_gr10x` + GMMU V3 `[V]`; live silicon pending* |
 
 ---
@@ -36,13 +36,13 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 | Subsystem | Status | Evidence | Notes |
 |---|---|---|---|
 | Repo layout & clean-room policy | **Done** | `[V]` | 1:1 mirror of `nvdriver` layout; zero proprietary artifacts in git |
-| PE32+ `.sys` build & kernel hygiene gate | **Done** | `[V]` | `tools/validate_all.ps1` + `tools/check_kernel_module.py` (`72,704` B, `largest_stack: 760`, `simd_instructions: 0`, `ntoskrnl.exe` only: 29 imports) |
-| `nv-win-abi` wire/WDDM/Escape codecs | **Wave 12** | `[A][V]` | Exact `0x608` B WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`0x11007`), `0x30` B `NvlEscapeHeader`, `12` B `NvAdminIoctlHeader`, all RM `0x0500_xxxx` + KMD `0x0100_xxxx` + Common `0x0200_xxxx` + dual `0xCDF8`/`0xC115` UMD codecs |
+| PE32+ `.sys` build & kernel hygiene gate | **Done** | `[V]` | `tools/validate_all.ps1` + `tools/check_kernel_module.py` (`73,728` B, `largest_stack: 760`, `simd_instructions: 0`, `ntoskrnl.exe` only: 29 imports) |
+| `nv-win-abi` wire/WDDM/Escape codecs | **Wave 14** | `[A][O][V]` | Exact `0x608` B WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`0x11007`), `0x30` B `NvlEscapeHeader`, `NvAdminEnumAdapters` (`0x08DE0004`) + `NvAdminIoctlHeader` (`0x08DE0008`), live-verified `KmdAdapterInfo`, `KmdVramMemoryInfo`, `UMDRIVERPRIVATE` (`0xCDF8`/`0x040D`) |
 | `nv-win-core` GSP-RM (`GB202`) & Pre-GSP (`GM200`/`GP102`/`GV100`) | **Wave 13** | `[A][V]` | Live `GspRuntimeSession`, FSP CoT, WPR2, Radix3, `GSP_RUN_CPU_SEQUENCER` (`0x1002`), `CONTINUATION_RECORD` (`0x47`) RPC forwarding, and full Pre-GSP Devinit/MC/ACR/PMU/GR pipeline |
 | `nv-win-core` VidMm/GMMU/VidSch/Display/Video | **Wave 12** | `[A][V]` | GMMU Ver1/2/3, HwQueue, GPFIFO, `SyncTimeline`, RC/TDR, 4-head Display/DCB/EDID/DP-AUX/VRR/HDCP/MPO3, NVDEC/NVENC (unlimited sessions)/OFA/NVJPG |
 | `nv-win-core` RM server & CUDA/NVML/NVAPI controls | **Wave 10** | `[A][V]` | Full RM/KMD/Common escape surface + telemetry/clocks/power/fan/NVLink/ECC/MIG/NVENC controls with all `nvdriver` unlocks preserved |
 | `kernel-wddm` WDDM 3.3 miniport (`nvdriver_wddm.sys`) | **Wave 13** | `[A][V]` | **56** compile-time `offset_of!`-proven WDDM 3.3 DDIs, real `DXGKRNL_INTERFACE` (`+0x18/+0x30/+0x60/+0x68`), NT spinlock IRQL guards, coherent DMA, DriverStore firmware loader, `\Device\NvAdminDevice` hook-and-chain |
-| Clean-room INF & VFIO Wave 14–15 scripts | **Wave 13** | `[V]` | Multi-gen `packaging/inf/nvdriver_wddm.inf` + `tools/{package_driver,capture_stock_baseline,replay_parity_suite}.ps1` |
+| Live RTX 5090 Stock `621.01` Wire Probe (`tools/live_wire_probe`) | **Wave 14** | `[O][V]` | Live read-only `D3DKMTQueryAdapterInfo`, `D3DKMTEscape`, `\\.\NvAdminDevice` (`0x08DE0004`/`0x08DE0008`) verification on VFIO RTX 5090; 7 real-silicon wire deltas closed (`reports/wave14-live-rtx5090-wire-verification.md`) |
 
 ---
 

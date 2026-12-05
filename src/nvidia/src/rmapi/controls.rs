@@ -24,6 +24,7 @@ pub mod cmd {
     // NV0000_CTRL_GPU_*
     pub const NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS: u32 = 0x0000_0201;
     pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO: u32 = 0x0000_0202;
+    pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
     pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
 
     // NV0080_CTRL_*
@@ -38,6 +39,7 @@ pub mod cmd {
     pub const NV2080_CTRL_CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
     pub const NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING: u32 = 0x2080_0111;
     pub const NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO: u32 = 0x2080_0119;
+    pub const NV2080_CTRL_CMD_GPU_GET_ID: u32 = 0x2080_0142;
     pub const NV2080_CTRL_CMD_GPU_GET_GID_INFO: u32 = 0x2080_014a;
     pub const NV2080_CTRL_CMD_GPU_GET_ENGINES_V2: u32 = 0x2080_0170;
     pub const NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0175;
@@ -69,6 +71,7 @@ pub mod cmd {
 
     // NV2080_CTRL_BUS_*
     pub const NV2080_CTRL_CMD_BUS_GET_PCI_INFO: u32 = 0x2080_1801;
+    pub const NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
     pub const NV2080_CTRL_CMD_BUS_GET_INFO_V2: u32 = 0x2080_1823;
     pub const NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS: u32 = 0x2080_182a;
     pub const NV2080_CTRL_CMD_BUS_GET_C2C_INFO: u32 = 0x2080_182b;
@@ -131,7 +134,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     match family {
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
-            short_name: b"GB202\0",
+            short_name: b"GB202-A\0",
             pci_device_id: 0x2b85,
             vram_mb: 32 * 1024,
             bus_width_bits: 512,
@@ -326,7 +329,10 @@ fn handle_gpu_attached_ids(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let slots = (params.len() / 4).min(32);
+    // Live-verified [O] on RTX 5090 621.01:
+    // - GPU_GET_ATTACHED_IDS (128B = 32 dwords): gpuIds[0] = gpu_id, [1..32] = 0xFFFFFFFF
+    // - GPU_GET_PROBED_IDS (384B = 96 dwords): gpuIds[0] = gpu_id, [1..32] & excludedGpuIds[32..64] = 0xFFFFFFFF
+    let slots = (params.len() / 4).min(64);
     wr32(params, 0, 0x0100); // GPU 0 ID
     for i in 1..slots {
         wr32(params, i * 4, u32::MAX);
@@ -335,17 +341,28 @@ fn handle_gpu_attached_ids(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_id_info(params: &mut [u8]) -> NvStatus {
+fn handle_gpu_id_info(params: &mut [u8], v2: bool) -> NvStatus {
     if params.len() < 32 {
         return NvStatus::INVALID_ARGUMENT;
     }
     let gpu_id = rd32(params, 0);
+    let eff_id = if gpu_id == 0 { 0x0100 } else { gpu_id };
     params.fill(0);
-    wr32(params, 0x00, if gpu_id == 0 { 0x0100 } else { gpu_id });
-    wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
-    wr32(params, 0x08, 0); // deviceInstance
-    wr32(params, 0x0c, 0); // subDeviceInstance
-    wr32(params, 0x10, 0x0100); // boardId
+    wr32(params, 0x00, eff_id);
+    if v2 {
+        // Live-verified [O] 32-byte NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS (621.01):
+        // +0x00 gpuId, +0x04 gpuFlags=1, +0x08 devInst=0, +0x0c subDevInst=0,
+        // +0x10 sliStatus=1, +0x14 boardId, +0x18 gpuInst=0, +0x1c numaId=-1
+        wr32(params, 0x04, 1);
+        wr32(params, 0x10, 1);
+        wr32(params, 0x14, eff_id);
+        wr32(params, 0x1c, u32::MAX);
+    } else {
+        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
+        wr32(params, 0x08, 0); // deviceInstance
+        wr32(params, 0x0c, 0); // subDeviceInstance
+        wr32(params, 0x10, eff_id); // boardId
+    }
     NvStatus::OK
 }
 
@@ -377,8 +394,14 @@ fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatu
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let src = if short { specs.short_name } else { specs.name };
-    let dst_off = 4; // +0x00 = flags (ASCII=0), +0x04 = nameString
+    // Live-verified [O] on RTX 5090 621.01:
+    // - 0x2080_0110 (68B in R620, 132B in R580): +0x00 = flags (0), +0x04 = ASCII name
+    // - 0x2080_0111 (64B): +0x00 = ASCII short name ("GB202-A\0"), NO 4-byte flags prefix!
+    let (src, dst_off) = if short {
+        (specs.short_name, 0)
+    } else {
+        (specs.name, 4)
+    };
     params.fill(0);
     let max_len = params.len().saturating_sub(dst_off);
     let n = src.len().min(max_len);
@@ -471,6 +494,9 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
     wr32(params, 0x00, arch);
     wr32(params, 0x04, impl_id);
     wr32(params, 0x08, rev);
+    if params.len() >= 16 {
+        wr32(params, 0x0c, 1); // subRevision (live-verified [O] on GB202 A1)
+    }
     NvStatus::OK
 }
 
@@ -483,7 +509,44 @@ fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     wr32(params, 0x00, pci_dev_id);
     wr32(params, 0x04, 0x1761_19da); // subsys
     wr32(params, 0x08, 0xa1); // rev
-    wr32(params, 0x0c, 0); // domain/bus
+    wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
+    NvStatus::OK
+}
+
+/// Live-verified `[O]` 200-byte `NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO` (`0x2080_1803`, `621.01`).
+#[inline(never)]
+fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < 200 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    params.fill(0);
+    // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
+    wr32(params, 0x00, 4);
+    // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
+    let bar0_mb: u32 = if specs.pci_device_id == 0x2b85 {
+        64
+    } else {
+        16
+    };
+    let bar0_bytes = u64::from(bar0_mb) << 20;
+    let bar1_mb = specs.vram_mb;
+    let bar1_bytes = u64::from(bar1_mb) << 20;
+    let bar2_mb: u32 = 32;
+    let bar2_bytes = u64::from(bar2_mb) << 20;
+
+    wr32(params, 0x0c, bar0_mb);
+    params[0x10..0x18].copy_from_slice(&bar0_bytes.to_le_bytes());
+    params[0x18..0x20].copy_from_slice(&0x0000_0000_8000_0000u64.to_le_bytes());
+
+    wr32(params, 0x24, bar1_mb);
+    params[0x28..0x30].copy_from_slice(&bar1_bytes.to_le_bytes());
+    params[0x30..0x38].copy_from_slice(&0x0000_3828_0000_0000u64.to_le_bytes());
+
+    wr32(params, 0x3c, bar2_mb);
+    params[0x40..0x48].copy_from_slice(&bar2_bytes.to_le_bytes());
+    params[0x48..0x50].copy_from_slice(&0x0000_3830_0000_0000u64.to_le_bytes());
+
+    params[0x60..0x68].copy_from_slice(&0x6000u64.to_le_bytes());
     NvStatus::OK
 }
 
@@ -573,9 +636,17 @@ fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
 
 #[inline(never)]
 fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
-    // NV2080_CTRL_GPU_GET_GID_INFO_PARAMS: +0x00 index, +0x04 flags, +0x08 length, +0x0c data[16]
+    // Live-verified [O] NV2080_CTRL_GPU_GET_GID_INFO_PARAMS (621.01, 268 B):
+    // +0x00 index, +0x04 flags (bit 0 = ASCII "GPU-..." format), +0x08 length, +0x0c data[...]
     if params.len() < 28 {
         return NvStatus::INVALID_ARGUMENT;
+    }
+    let flags = rd32(params, 0x04);
+    if (flags & 1) != 0 && params.len() >= 0x0c + 41 {
+        const ASCII_GID: &[u8; 41] = b"GPU-4e562b85-aa12-0005-8001-10de00000001\0";
+        wr32(params, 0x08, ASCII_GID.len() as u32);
+        params[0x0c..0x0c + ASCII_GID.len()].copy_from_slice(ASCII_GID);
+        return NvStatus::OK;
     }
     wr32(params, 0x08, 16);
     // Deterministic 16-byte GPU UUID derived from PCI device ID + SM count.
@@ -667,7 +738,8 @@ pub fn dispatch_rm_control(
         cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
             handle_gpu_attached_ids(params)
         }
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(params),
+        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(params, false),
+        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(params, true),
         cmd::NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -708,6 +780,13 @@ pub fn dispatch_rm_control(
             wr32(params, 0, 0); // SILICON
             NvStatus::OK
         }
+        cmd::NV2080_CTRL_CMD_GPU_GET_ID => {
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0x0100);
+            NvStatus::OK
+        }
         cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => handle_gpu_engines(params),
         cmd::NV2080_CTRL_CMD_GPU_GET_INFO_V2 => handle_gpu_info_v2(identity, params),
         cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
@@ -717,6 +796,7 @@ pub fn dispatch_rm_control(
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO => {
             if params.len() < 4 {
@@ -762,7 +842,8 @@ pub fn dispatch_rm_control(
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            wr32(params, 0, 0); // P0
+            // Live-verified [O] on RTX 5090 621.01: P-state is a bitmask (1 << N; 0x01 = P0, 0x100 = P8).
+            wr32(params, 0, 1 << 0); // P0
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_PERF_GET_UTILIZATION => {

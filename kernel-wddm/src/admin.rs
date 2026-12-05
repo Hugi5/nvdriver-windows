@@ -16,7 +16,7 @@ use crate::nt::{
 };
 use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use nv_win_abi::wddm::IOCTL_NV_ADMIN_ESCAPE;
+use nv_win_abi::wddm::{IOCTL_NV_ADMIN_ENUM_ADAPTERS, IOCTL_NV_ADMIN_ESCAPE};
 use nv_win_abi::NtStatus;
 use nv_win_core::rmapi::RmServer;
 
@@ -101,7 +101,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
     let ioctl = unsafe { (*stack).io_control_code };
     // Enforce METHOD_BUFFERED (low 2 bits == 0) matching nvlddmkm.sys 0x141997f28.
-    if (ioctl & 0x3) != 0 || ioctl != IOCTL_NV_ADMIN_ESCAPE {
+    let supported_ioctl = ioctl == IOCTL_NV_ADMIN_ESCAPE || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS;
+    if (ioctl & 0x3) != 0 || !supported_ioctl {
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
     }
 
@@ -120,7 +121,12 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
     let srv = unsafe { &mut *srv_ptr };
-    match srv.dispatch_admin_ioctl(None, buf) {
+    let res = if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
+        srv.dispatch_admin_enum_adapters(buf)
+    } else {
+        srv.dispatch_admin_ioctl(None, buf)
+    };
+    match res {
         Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
         Err(nv_err) => unsafe { complete_irp(irp, NtStatus::from_nv_status(nv_err), 0) },
     }

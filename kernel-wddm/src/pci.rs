@@ -22,8 +22,9 @@ impl MappedBar0 {
     }
 
     /// Maps a PCI memory BAR uncached via `MmMapIoSpaceEx`.
+    /// Live RTX 5090 (`GB202`, `621.01` `[O]`) exposes a 64 MiB (`0x0400_0000`) BAR0 register space.
     pub unsafe fn map(bar: PciResourceBar) -> Option<Self> {
-        let map_len = (bar.size as usize).min(0x0100_0000);
+        let map_len = (bar.size as usize).min(0x0400_0000);
         if map_len < 0x1000 || bar.physical_address == 0 {
             return None;
         }

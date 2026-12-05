@@ -139,30 +139,48 @@ pub const NVL_ESC_SIGNATURE: u32 = 0x4E56_4441;
 pub const NVL_ESC_VERSION_1_2: u32 = 0x0001_0002;
 /// Client signature at `+0x0c` (`"NV**"`) checked by `nvlddmkm.sys` `0x140e4d178`.
 pub const NVL_ESC_CLIENT_SIGNATURE: u32 = 0x4E56_2A2A;
+/// KMD reply signature written at `+0x0c` (`"NVKM"`) in `UMDRIVERPRIVATE` responses
+/// (live-verified `[O]` on RTX 5090 stock `621.01`).
+pub const NVL_ESC_KMD_SIGNATURE: u32 = 0x4E56_4B4D;
 /// Minimum `D3DKMTEscape` private data size (`0x30` = 48 bytes) checked by `nvlddmkm.sys` `0x140e4d16c`.
 pub const NVL_ESC_HEADER_BYTES: usize = 0x30;
 /// Completion status written into `NvlEscapeHeader.reserved1[2]` (`+0x2c`) on success
-/// (verified checked as `>= 1` in `621.47` `nvcuda64.dll` `0x1802857af`, `0x1802862ce`).
+/// (verified checked as `>= 1` in `621.47` `nvcuda64.dll` `0x1802857af`, `0x1802862ce` and live `[O]` `621.01`).
 pub const NVL_ESC_STATUS_SUCCESS: u32 = 1;
 
-/// `DeviceIoControl` code sent by `nvcuda64.dll` (`0x18028517b`) to `\\.\NvAdminDevice`.
+/// `DeviceIoControl` code sent by `nvcuda64.dll` (`0x1802830da`, live `[O]` `621.01`) to
+/// `\\.\NvAdminDevice` to enumerate WDDM (`mode=1`) / TCC (`mode=2`) adapter IDs (`0x88` B).
+pub const IOCTL_NV_ADMIN_ENUM_ADAPTERS: u32 = 0x08DE_0004;
+/// `DeviceIoControl` code sent by `nvcuda64.dll` (`0x18028517b`, live `[O]` `621.01`) to `\\.\NvAdminDevice`.
 pub const IOCTL_NV_ADMIN_ESCAPE: u32 = 0x08DE_0008;
 
-/// REA-verified `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) layout constants (`621.47` R620 & `582.78` R580).
+/// REA + live-verified `[O]` `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) layout constants (`621.01`/`621.47` R620 & `582.78` R580).
 pub const UMDRIVERPRIVATE_SIZE_621: usize = 0xCDF8;
 pub const UMDRIVERPRIVATE_SIZE_582: usize = 0xC115;
 pub const UMDRIVERPRIVATE_COMPACT_SIZE: usize = 0x040D;
 pub const UMDRIVERPRIVATE_VERSION_1_4: u32 = 0x0001_0004;
+pub const UMDRIVERPRIVATE_OFF_STATUS: usize = 0x0010;
 pub const UMDRIVERPRIVATE_OFF_ADAPTER_ID: usize = 0x001C;
+pub const UMDRIVERPRIVATE_OFF_PCI_DEV_ID: usize = 0x0030;
+pub const UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID: usize = 0x0034;
+pub const UMDRIVERPRIVATE_OFF_PCI_REV_ID: usize = 0x0038;
+pub const UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID: usize = 0x003C;
+pub const UMDRIVERPRIVATE_OFF_ARCH_ID: usize = 0x00EC;
 pub const UMDRIVERPRIVATE_OFF_GPU_COUNT: usize = 0x3DF8;
+pub const UMDRIVERPRIVATE_OFF_GPU_COUNT_621: usize = 0x3DFC;
 pub const UMDRIVERPRIVATE_OFF_GPU_IDS: usize = 0x3E04;
+pub const UMDRIVERPRIVATE_OFF_BOARD_ID_A: usize = 0x3E24;
+pub const UMDRIVERPRIVATE_OFF_BOARD_ID_B: usize = 0x3E44;
+pub const UMDRIVERPRIVATE_OFF_DRV_VER_621: usize = 0xBCC0;
 
 /// REA-verified `escape_id` constants observed in `621.47` `nvcuda64.dll`, `nvml.dll`, `nvapi64_impl.dll`.
 pub mod esc_id {
-    /// KMD adapter info escape (`0xc0` bytes, `0x18041263c`).
+    /// KMD adapter info escape (`0xc0` bytes, live `[O]` `621.01`: version num + branch + adapter name).
     pub const KMD_ADAPTER_INFO: u32 = 0x0100_0001;
-    /// KMD driver version escape (`0x54` bytes, `nvml.dll` `0x18016939a`, `nvapi64_impl.dll` `0x18002c8bf`).
-    pub const KMD_GET_DRIVER_VERSION: u32 = 0x0100_0012;
+    /// KMD VRAM memory info escape (`0x54` bytes, live `[O]` `621.01`: total/usable/free VRAM & shared sysmem in KiB).
+    pub const KMD_GET_VRAM_MEMORY_INFO: u32 = 0x0100_0012;
+    /// Backwards-compatible alias for `0x0100_0012`.
+    pub const KMD_GET_DRIVER_VERSION: u32 = KMD_GET_VRAM_MEMORY_INFO;
     /// KMD feature mask query (`0x3c` bytes, `nvapi64_impl.dll` `0x180041c50`).
     pub const KMD_QUERY_FEATURE_MASK: u32 = 0x0100_0046;
     /// KMD registry / feature dword query (`0x3c` bytes, `nvcuda64.dll` `0x1804c11b3`).
@@ -374,18 +392,18 @@ impl Wire for RmShare {
     }
 }
 
-/// 144-byte (`0x90`) payload for `KMD_ADAPTER_INFO` (`0x01000001`, total `0xc0` B).
+/// Live-verified `[O]` 144-byte (`0x90` B) `KMD_ADAPTER_INFO` (`0x01000001`, total `0xc0` B)
+/// payload layout observed on RTX 5090 stock `621.01`:
+/// - `+0x00`: decimal driver version (`62101` = `621.01 * 100`)
+/// - `+0x10`: 64-byte ASCII branch string (e.g. `"r620_97-3\0"`)
+/// - `+0x50`: 64-byte ASCII adapter product name (e.g. `"NVIDIA GeForce RTX 5090\0"`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct KmdAdapterInfo {
-    pub flags: u32,
-    pub adapter_id: u32,
-    pub chip_id: u32,
-    pub arch_id: u32,
-    pub gpu_count: u32,
-    pub gpu_id: u32,
-    pub driver_version: [u8; 32],
-    pub reserved: [u8; 88],
+    pub driver_version_num: u32,
+    pub reserved0: [u32; 3],
+    pub branch_name: [u8; 64],
+    pub adapter_name: [u8; 64],
 }
 
 impl Wire for KmdAdapterInfo {
@@ -393,33 +411,125 @@ impl Wire for KmdAdapterInfo {
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
-        let mut driver_version = [0u8; 32];
-        driver_version.copy_from_slice(&bytes[0x18..0x38]);
-        let mut reserved = [0u8; 88];
-        reserved.copy_from_slice(&bytes[0x38..0x90]);
+        let mut branch_name = [0u8; 64];
+        branch_name.copy_from_slice(&bytes[0x10..0x50]);
+        let mut adapter_name = [0u8; 64];
+        adapter_name.copy_from_slice(&bytes[0x50..0x90]);
         Ok(Self {
-            flags: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            adapter_id: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            chip_id: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            arch_id: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            gpu_count: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
-            gpu_id: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
-            driver_version,
-            reserved,
+            driver_version_num: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            reserved0: [
+                u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
+                u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
+                u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+            ],
+            branch_name,
+            adapter_name,
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
         bytes.fill(0);
-        bytes[0x00..0x04].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.adapter_id.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.chip_id.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.arch_id.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.gpu_count.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&self.gpu_id.to_le_bytes());
-        bytes[0x18..0x38].copy_from_slice(&self.driver_version);
-        bytes[0x38..0x90].copy_from_slice(&self.reserved);
+        bytes[0x00..0x04].copy_from_slice(&self.driver_version_num.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.reserved0[0].to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.reserved0[1].to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self.reserved0[2].to_le_bytes());
+        bytes[0x10..0x50].copy_from_slice(&self.branch_name);
+        bytes[0x50..0x90].copy_from_slice(&self.adapter_name);
+        Ok(())
+    }
+}
+
+/// Live-verified `[O]` 36-byte (`0x24` B) `KMD_GET_VRAM_MEMORY_INFO` (`0x01000012`, total `0x54` B)
+/// payload layout observed on RTX 5090 stock `621.01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KmdVramMemoryInfo {
+    /// `+0x00`: Total framebuffer VRAM in KiB (e.g. `33_389_568` = `32,607` MiB on RTX 5090).
+    pub total_vram_kb: u32,
+    /// `+0x04`: Usable framebuffer VRAM in KiB (total minus reserved).
+    pub usable_vram_kb: u32,
+    /// `+0x08`: Currently free framebuffer VRAM in KiB.
+    pub free_vram_kb: u32,
+    /// `+0x0c`: Reserved / eviction count.
+    pub reserved0: u32,
+    /// `+0x10`: Shared system memory limit in KiB.
+    pub shared_sysmem_kb: u32,
+    /// `+0x14..+0x24`: Trailing reserved dwords.
+    pub reserved1: [u32; 4],
+}
+
+impl Wire for KmdVramMemoryInfo {
+    const SIZE: usize = 0x24;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        Ok(Self {
+            total_vram_kb: rd(0x00),
+            usable_vram_kb: rd(0x04),
+            free_vram_kb: rd(0x08),
+            reserved0: rd(0x0c),
+            shared_sysmem_kb: rd(0x10),
+            reserved1: [rd(0x14), rd(0x18), rd(0x1c), rd(0x20)],
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0x00..0x04].copy_from_slice(&self.total_vram_kb.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.usable_vram_kb.to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.free_vram_kb.to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self.reserved0.to_le_bytes());
+        bytes[0x10..0x14].copy_from_slice(&self.shared_sysmem_kb.to_le_bytes());
+        for (i, &v) in self.reserved1.iter().enumerate() {
+            let off = 0x14 + i * 4;
+            bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// Live-verified `[O]` 136-byte (`0x88` B) `\\.\NvAdminDevice` `IOCTL_NV_ADMIN_ENUM_ADAPTERS`
+/// (`0x08DE0004`) buffer layout observed on RTX 5090 stock `621.01`:
+/// - `+0x00`: `mode` (`1` = WDDM, `2` = TCC)
+/// - `+0x04`: `adapter_count`
+/// - `+0x08..+0x88`: `adapter_ids[32]` (e.g. `adapter_ids[0] = 0x0600`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct NvAdminEnumAdapters {
+    pub mode: u32,
+    pub adapter_count: u32,
+    pub adapter_ids: [u32; 32],
+}
+
+impl Wire for NvAdminEnumAdapters {
+    const SIZE: usize = 0x88;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let mut adapter_ids = [0u32; 32];
+        for (i, slot) in adapter_ids.iter_mut().enumerate() {
+            *slot = rd(0x08 + i * 4);
+        }
+        Ok(Self {
+            mode: rd(0x00),
+            adapter_count: rd(0x04),
+            adapter_ids,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0x00..0x04].copy_from_slice(&self.mode.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.adapter_count.to_le_bytes());
+        for (i, &id) in self.adapter_ids.iter().enumerate() {
+            let off = 0x08 + i * 4;
+            bytes[off..off + 4].copy_from_slice(&id.to_le_bytes());
+        }
         Ok(())
     }
 }
@@ -1189,8 +1299,18 @@ mod tests {
     #[test]
     fn wave5_rm_0500_and_kmd_adapter_info_layouts_and_roundtrips() {
         assert_eq!(size_of::<KmdAdapterInfo>(), 0x90);
-        assert_eq!(offset_of!(KmdAdapterInfo, chip_id), 0x08);
-        assert_eq!(offset_of!(KmdAdapterInfo, driver_version), 0x18);
+        assert_eq!(offset_of!(KmdAdapterInfo, driver_version_num), 0x00);
+        assert_eq!(offset_of!(KmdAdapterInfo, branch_name), 0x10);
+        assert_eq!(offset_of!(KmdAdapterInfo, adapter_name), 0x50);
+        assert_eq!(size_of::<KmdVramMemoryInfo>(), 0x24);
+        assert_eq!(offset_of!(KmdVramMemoryInfo, total_vram_kb), 0x00);
+        assert_eq!(offset_of!(KmdVramMemoryInfo, usable_vram_kb), 0x04);
+        assert_eq!(offset_of!(KmdVramMemoryInfo, free_vram_kb), 0x08);
+        assert_eq!(offset_of!(KmdVramMemoryInfo, shared_sysmem_kb), 0x10);
+        assert_eq!(size_of::<NvAdminEnumAdapters>(), 0x88);
+        assert_eq!(offset_of!(NvAdminEnumAdapters, mode), 0x00);
+        assert_eq!(offset_of!(NvAdminEnumAdapters, adapter_count), 0x04);
+        assert_eq!(offset_of!(NvAdminEnumAdapters, adapter_ids), 0x08);
 
         assert_eq!(size_of::<RmConfigGet>(), 20);
         assert_eq!(offset_of!(RmConfigGet, value), 0x0c);
