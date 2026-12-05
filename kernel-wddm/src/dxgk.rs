@@ -723,8 +723,33 @@ pub struct DriverInitializationData {
     pub _reserved_398: Pvoid,
     /// `+0x3a0` (slot 116): `DxgkDdiResetHwEngine` (WDK `dispmprt.h`)
     pub dxgk_ddi_reset_hw_engine: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x3a8..+0x478`: WDDM 2.2–2.4 slots (27 slots)
-    pub _reserved_3a8_480: [Pvoid; 27],
+    /// `+0x3a8..+0x3b0`: `CreatePeriodicFrameNotification`, `DestroyPeriodicFrameNotification` (2 slots)
+    pub _reserved_3a8_3b8: [Pvoid; 2],
+    /// `+0x3b8` (slot 119): `DxgkDdiSetTimingsFromVidPn` (mandatory in WDDM 2.2+)
+    pub dxgk_ddi_set_timings_from_vid_pn:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3c0` (slot 120): `DxgkDdiSetTargetGamma`
+    pub dxgk_ddi_set_target_gamma: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3c8` (slot 121): `DxgkDdiSetTargetContentType`
+    pub dxgk_ddi_set_target_content_type:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3d0` (slot 122): `DxgkDdiSetTargetAnalogCopyProtection`
+    pub dxgk_ddi_set_target_analog_copy_protection:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3d8` (slot 123): `DxgkDdiSetTargetAdjustedColorimetry`
+    pub dxgk_ddi_set_target_adjusted_colorimetry:
+        Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
+    /// `+0x3e0` (slot 124): `DxgkDdiDisplayDetectControl`
+    pub dxgk_ddi_display_detect_control:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3e8` (slot 125): `DxgkDdiQueryConnectionChange`
+    pub dxgk_ddi_query_connection_change:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3f0` (slot 126): `DxgkDdiExchangePreStartInfo`
+    pub dxgk_ddi_exchange_pre_start_info:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x3f8..+0x478`: Remaining WDDM 2.2–2.4 slots (17 slots)
+    pub _reserved_3f8_480: [Pvoid; 17],
     /// `+0x480` (slot 144): `DxgkDdiSignalMonitoredFence` (WDK `dispmprt.h`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
@@ -864,6 +889,24 @@ const _: () = {
         ) == 0x390
     );
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_reset_hw_engine) == 0x3a0);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_timings_from_vid_pn) == 0x3b8);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_target_gamma) == 0x3c0);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_target_content_type) == 0x3c8);
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_set_target_analog_copy_protection
+        ) == 0x3d0
+    );
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_set_target_adjusted_colorimetry
+        ) == 0x3d8
+    );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_display_detect_control) == 0x3e0);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_query_connection_change) == 0x3e8);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_exchange_pre_start_info) == 0x3f0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_signal_monitored_fence) == 0x480);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_present_to_hw_queue) == 0x488);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3) == 0x4c8);
@@ -902,7 +945,7 @@ impl DriverInitializationData {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
             let table = &mut *dst;
-            table.version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+            table.version = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_4;
             table.dxgk_ddi_add_device = Some(dxgk_ddi_add_device);
             table.dxgk_ddi_start_device = Some(dxgk_ddi_start_device);
             table.dxgk_ddi_stop_device = Some(dxgk_ddi_stop_device);
@@ -983,6 +1026,16 @@ impl DriverInitializationData {
             table.dxgk_ddi_destroy_hw_queue = Some(dxgk_ddi_destroy_hw_queue);
             table.dxgk_ddi_submit_command_to_hw_queue = Some(dxgk_ddi_submit_command_to_hw_queue);
             table.dxgk_ddi_reset_hw_engine = Some(dxgk_ddi_reset_hw_engine);
+            table.dxgk_ddi_set_timings_from_vid_pn = Some(dxgk_ddi_set_timings_from_vid_pn);
+            table.dxgk_ddi_set_target_gamma = Some(dxgk_ddi_set_target_gamma);
+            table.dxgk_ddi_set_target_content_type = Some(dxgk_ddi_set_target_content_type);
+            table.dxgk_ddi_set_target_analog_copy_protection =
+                Some(dxgk_ddi_set_target_analog_copy_protection);
+            table.dxgk_ddi_set_target_adjusted_colorimetry =
+                Some(dxgk_ddi_set_target_adjusted_colorimetry);
+            table.dxgk_ddi_display_detect_control = Some(dxgk_ddi_display_detect_control);
+            table.dxgk_ddi_query_connection_change = Some(dxgk_ddi_query_connection_change);
+            table.dxgk_ddi_exchange_pre_start_info = Some(dxgk_ddi_exchange_pre_start_info);
             table.dxgk_ddi_signal_monitored_fence = Some(dxgk_ddi_signal_monitored_fence);
             table.dxgk_ddi_present_to_hw_queue = Some(dxgk_ddi_present_to_hw_queue);
             table.dxgk_ddi_control_interrupt3 = Some(dxgk_ddi_control_interrupt3);
@@ -1402,6 +1455,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             } else {
                 0
             };
+            if pci_bus != 0 {
+                ctx.rm_server.set_gpu_id(pci_bus << 8);
+            }
             let gsp = unsafe { &mut *ctx.gsp_session };
             let gsp_res = unsafe {
                 gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
@@ -1799,7 +1855,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { core::slice::from_raw_parts(q.input_data.cast::<u8>(), 0x10) };
                     out[..0x10].copy_from_slice(inp);
                 }
-                match fill_umdriver_private(ctx.adapter.identity, 1, 0x0600, out) {
+                match fill_umdriver_private(ctx.adapter.identity, 1, ctx.rm_server.gpu_id(), out) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
@@ -1936,25 +1992,151 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::SUCCESS.raw()
             }
         }
+        Some(QueryAdapterInfoType::QueryColorimetryOverrides) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                // Zeroed DXGK_COLORIMETRY signals "no EDID colorimetry overrides".
+                out.fill(0);
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::NodePerfData) => {
+            if q.output_data.is_null() || q.output_data_size < 0x20 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
+                let hz: u64 = 2_407_000_000;
+                out[0x00..0x08].copy_from_slice(&hz.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&hz.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&hz.to_le_bytes());
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::AdapterPerfData) => {
+            // Packed `#pragma pack(push, 1)` in `d3dkmdt.h:1493..2501` -> `sizeof(DXGK_ADAPTER_PERFDATA) == 0x35`.
+            if q.output_data.is_null() || q.output_data_size < 0x35 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let mut temp_deci_c: u32 = 0;
+                if !ctx.gsp_session.is_null() {
+                    const THERM_BUF_LEN: usize = 0xcfc;
+                    let raw = unsafe {
+                        ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG)
+                    };
+                    if !raw.is_null() {
+                        let ctx_mut =
+                            unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+                        let scratch = unsafe {
+                            core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
+                        };
+                        let _guard = unsafe { ctx_mut.state_lock.lock_raise_to_dpc() };
+                        if !ctx_mut.gsp_session.is_null() {
+                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
+                            if let Some(t) = unsafe {
+                                gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
+                            } {
+                                temp_deci_c = t;
+                            }
+                        }
+                        drop(_guard);
+                        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+                    }
+                }
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                // DXGK_ADAPTER_PERFDATA (d3dkmdt.h, 0x38 B):
+                // +0x00 MemoryFrequency, +0x08 MaxMemoryFrequency, +0x10 MaxMemoryFrequencyOC,
+                // +0x28 FanRPM, +0x2c Power (0.1%), +0x30 Temperature (0.1 C)
+                let mem_hz: u64 = 14_000_000_000;
+                out[0x00..0x08].copy_from_slice(&mem_hz.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&mem_hz.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&mem_hz.to_le_bytes());
+                out[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+                out[0x2c..0x30].copy_from_slice(&73u32.to_le_bytes());
+                out[0x30..0x34].copy_from_slice(&temp_deci_c.to_le_bytes());
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::AdapterPerfDataCaps) => {
+            if q.output_data.is_null() || q.output_data_size < 0x1c {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
+                out[0x00..0x08].copy_from_slice(&1_792_000_000_000u64.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&64_000_000_000u64.to_le_bytes());
+                out[0x10..0x14].copy_from_slice(&3200u32.to_le_bytes());
+                out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
+                out[0x18..0x1c].copy_from_slice(&880u32.to_le_bytes());
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::GpuVersion) => {
+            if q.output_data.is_null() || q.output_data_size < 0x80 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
+                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                    out[i * 2] = b;
+                }
+                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
+                    out[0x40 + i * 2] = b;
+                }
+                NtStatus::SUCCESS.raw()
+            }
+        }
         Some(QueryAdapterInfoType::WddmDeviceCaps) => {
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2 = 0x2000).
-                unsafe { *q.output_data.cast::<u32>() = 0x2000 };
+                // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2_4 = 0x2400).
+                unsafe { *q.output_data.cast::<u32>() = 0x2400 };
                 NtStatus::SUCCESS.raw()
             }
         }
         _ => NtStatus::NOT_SUPPORTED.raw(),
     };
-    klog::record(
-        b"QAI",
-        u64::from(q.r#type),
-        u64::from(q.input_data_size),
-        u64::from(q.output_data_size),
-        u64::from(status as u32),
-    );
-    unsafe { klog::flush_to_file() };
+    if q.r#type != 24 && q.r#type != 25 {
+        klog::record(
+            b"QAI",
+            u64::from(q.r#type),
+            u64::from(q.input_data_size),
+            u64::from(q.output_data_size),
+            u64::from(status as u32),
+        );
+    }
     unsafe {
         DbgPrintEx(
             DPFLTR_IHVVIDEO_ID,
@@ -2566,6 +2748,22 @@ unsafe extern "system" fn dxgk_ddi_escape(
             esc.private_driver_data_size as usize,
         )
     };
+    let (esc_id, esc_sub) = if buf.len() >= 0x30 {
+        // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
+        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let sub = match eid {
+            0x0500_002b | 0x0500_0024 if buf.len() >= 0x3c => {
+                u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap())
+            }
+            0x0500_0003 | 0x0500_0021 | 0x0500_002a if buf.len() >= 0x40 => {
+                u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap())
+            }
+            _ => u32::from_le_bytes(buf[0x00..0x04].try_into().unwrap()),
+        };
+        (eid, sub)
+    } else {
+        (0, 0)
+    };
     let res = if !ctx.gsp_session.is_null() {
         let gsp = unsafe { &mut *ctx.gsp_session };
         unsafe {
@@ -2579,6 +2777,15 @@ unsafe extern "system" fn dxgk_ddi_escape(
     } else {
         dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
     };
+    if let Err(nv_err) = res {
+        klog::record(
+            b"DgkEsErr",
+            u64::from(esc_id),
+            buf.len() as u64,
+            u64::from(esc_sub),
+            u64::from(nv_err.0),
+        );
+    }
     match res {
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
@@ -2806,6 +3013,64 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_context(_h_hw_context: Pvoid) -> N
 }
 
 unsafe extern "system" fn dxgk_ddi_reset_hw_engine(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_timings_from_vid_pn(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_target_gamma(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_target_content_type(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_target_analog_copy_protection(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_target_adjusted_colorimetry(
+    _adapter: Pvoid,
+    _target_id: u32,
+    _adjusted_colorimetry: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_display_detect_control(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_query_connection_change(
+    _adapter: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if !args.is_null() {
+        let out = unsafe { core::slice::from_raw_parts_mut(args.cast::<u8>(), 24) };
+        out.fill(0);
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_exchange_pre_start_info(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
     NtStatus::SUCCESS.raw()
 }
 

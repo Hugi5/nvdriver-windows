@@ -10,6 +10,7 @@ use crate::{check, Wire, WireError};
 
 /// REA-verified `DXGKDDI_INTERFACE_VERSION_*` constants accepted by `displib!DxgkInitialize`.
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_4: u32 = 0x9006;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_7: u32 = 0xB004;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM3_0: u32 = 0xE003;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM3_1: u32 = 0xF003;
@@ -68,6 +69,10 @@ pub enum QueryAdapterInfoType {
     PageTableLevelDesc = 14,
     PhysicalAdapterCaps = 15,
     DisplayDriverCapsExt = 16,
+    QueryColorimetryOverrides = 19,
+    NodePerfData = 24,
+    AdapterPerfData = 25,
+    AdapterPerfDataCaps = 26,
     GpuVersion = 27,
     DeviceTypeCaps = 28,
     WddmDeviceCaps = 29,
@@ -88,6 +93,10 @@ impl QueryAdapterInfoType {
             14 => Some(Self::PageTableLevelDesc),
             15 => Some(Self::PhysicalAdapterCaps),
             16 => Some(Self::DisplayDriverCapsExt),
+            19 => Some(Self::QueryColorimetryOverrides),
+            24 => Some(Self::NodePerfData),
+            25 => Some(Self::AdapterPerfData),
+            26 => Some(Self::AdapterPerfDataCaps),
             27 => Some(Self::GpuVersion),
             28 => Some(Self::DeviceTypeCaps),
             29 => Some(Self::WddmDeviceCaps),
@@ -178,18 +187,30 @@ pub const UMDRIVERPRIVATE_OFF_DRV_VER_621: usize = 0xBCC0;
 pub mod esc_id {
     /// KMD adapter info escape (`0xc0` bytes, live `[O]` `621.01`: version num + branch + adapter name).
     pub const KMD_ADAPTER_INFO: u32 = 0x0100_0001;
+    /// KMD registry / setting query escape (`>= 0x140` bytes, `0x240` B in `nvoglv64.dll`).
+    pub const KMD_QUERY_REGISTRY: u32 = 0x0100_0003;
     /// KMD VRAM memory info escape (`0x54` bytes, live `[O]` `621.01`: total/usable/free VRAM & shared sysmem in KiB).
     pub const KMD_GET_VRAM_MEMORY_INFO: u32 = 0x0100_0012;
     /// Backwards-compatible alias for `0x0100_0012`.
     pub const KMD_GET_DRIVER_VERSION: u32 = KMD_GET_VRAM_MEMORY_INFO;
+    /// KMD PCI location / bus topology query (`0x54` bytes, `nvcuda64.dll` `0x180493640`).
+    pub const KMD_GET_PCI_LOCATION: u32 = 0x0100_002b;
     /// KMD feature mask query (`0x3c` bytes, `nvapi64_impl.dll` `0x180041c50`).
     pub const KMD_QUERY_FEATURE_MASK: u32 = 0x0100_0046;
+    /// KMD OpenGL/Vulkan device context cookie query (`0x38` bytes, `nvoglv64.dll` `0x180a6755f`).
+    pub const KMD_GET_DEVICE_CONTEXT_HANDLE: u32 = 0x0100_0057;
+    /// KMD Vulkan/OpenGL adapter capability query (`0x40` bytes, `nvoglv64.dll`).
+    pub const KMD_QUERY_CAPS_69: u32 = 0x0100_0069;
+    /// KMD OpenGL/Vulkan feature flag query (`0xa8` bytes, `"NVGL"`, `nvoglv64.dll` `0x180a6a8c3`).
+    pub const KMD_QUERY_GL_FEATURE: u32 = 0x0100_0107;
     /// KMD registry / feature dword query (`0x3c` bytes, `nvcuda64.dll` `0x1804c11b3`).
     pub const KMD_GET_REGISTRY_DWORD: u32 = 0x0100_0077;
     /// KMD Resizable BAR state query (`0x34` bytes, `nvapi64_impl.dll` `0x180041e98`).
     pub const KMD_QUERY_REBAR_STATE: u32 = 0x0100_0080;
     /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
     pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
+    /// CUDA KMD unified virtual address (UVA) range query (`0x45` bytes, `nvcuda64.dll` `0x1804c5b75`).
+    pub const KMD_CUDA_QUERY_UVA_RANGE: u32 = 0x0100_0113;
     /// KMD WDDM caps query (`0x34` bytes, `nvcuda64.dll` `0x1804c74bf`).
     pub const KMD_QUERY_WDDM_CAPS: u32 = 0x0100_013e;
     /// KMD TCC mode query (`0x36` bytes, `nvcuda64.dll` `0x1804c730b`).
@@ -212,6 +233,8 @@ pub mod esc_id {
     pub const KMD_CUDA_BATCH_MAP_OP: u32 = 0x0100_014e;
     /// CUDA KMD API version (`0x34` bytes, `nvcuda64.dll` `0x1803f32f3`).
     pub const KMD_CUDA_GET_API_VERSION: u32 = 0x0100_0150;
+    /// CUDA KMD GPU VA query / reservation (`0x50` bytes, `nvcuda64.dll` `0x1804c70a3`).
+    pub const KMD_CUDA_QUERY_VA_162: u32 = 0x0100_0162;
     /// CUDA KMD static topology (`0x404d` bytes, `nvcuda64.dll` `0x1803f54d7`).
     pub const KMD_CUDA_GET_STATIC_TOPOLOGY: u32 = 0x0100_0164;
     /// CUDA KMD register resource (`0x44` bytes, `nvcuda64.dll` `0x1804c1ef3`).
@@ -224,12 +247,18 @@ pub mod esc_id {
     pub const KMD_CUDA_ACQUIRE_CONTEXT: u32 = 0x0100_016c;
     /// CUDA KMD release context (`0x38` bytes, `nvcuda64.dll` `0x1804c19ef`).
     pub const KMD_CUDA_RELEASE_CONTEXT: u32 = 0x0100_016d;
+    /// CUDA KMD query context ID (`0x34` bytes, `nvcuda64.dll` `0x1804c6e05`).
+    pub const KMD_CUDA_QUERY_CTX_ID: u32 = 0x0100_0170;
+    /// CUDA KMD set context param (`0x34` bytes, `nvcuda64.dll` `0x1804c6f7b`).
+    pub const KMD_CUDA_SET_CTX_PARAM: u32 = 0x0100_0171;
     /// NVML KMD query power state (`0x36` bytes, `nvml.dll` `0x18016d046`).
     pub const KMD_NVML_QUERY_POWER_STATE: u32 = 0x0100_0176;
     /// NVML KMD telemetry snapshot (`0x78` bytes, `nvml.dll` `0x18016ce0e`).
     pub const KMD_NVML_GET_TELEMETRY: u32 = 0x0100_0177;
     /// NVML KMD utilization snapshot (`0x50` bytes, `nvml.dll` `0x18016cf56`).
     pub const KMD_NVML_GET_UTILIZATION: u32 = 0x0100_017b;
+    /// Common DRS / profile setting query (`0xac` bytes, `"NVDX"`, `nvoglv64.dll`).
+    pub const COMMON_DRS_QUERY: u32 = 0x0200_000c;
     /// Common query event state (`0x0200_001e`, `nvcuda64.dll`).
     pub const COMMON_QUERY_EVENT_STATE: u32 = 0x0200_001e;
     /// Common process/adapter identity (`0xdc` bytes, `nvcuda64.dll` `0x1804c6505`).
@@ -1081,7 +1110,8 @@ pub struct NvlEscapeHeader {
 
 impl NvlEscapeHeader {
     pub const fn is_valid_signature(&self) -> bool {
-        self.signature == NVL_ESC_SIGNATURE && self.client_signature == NVL_ESC_CLIENT_SIGNATURE
+        // Real nvlddmkm.sys accepts "NVDA" + any "NV__" client signature ("NV**", "NVDX", "NVGL", "NVKM").
+        self.signature == NVL_ESC_SIGNATURE && (self.client_signature >> 16) == 0x4E56
     }
 
     pub const fn category(&self) -> EscapeCategory {
@@ -1479,6 +1509,42 @@ mod tests {
         let mut raw_m = [0u8; QueryGpuMmuCaps::SIZE];
         mmu.encode(&mut raw_m).unwrap();
         assert_eq!(QueryGpuMmuCaps::decode(&raw_m).unwrap(), mmu);
+    }
+
+    #[test]
+    fn wave16_wddm24_qai_and_client_signatures() {
+        assert!(is_supported_dxgk_interface_version(
+            DXGKDDI_INTERFACE_VERSION_WDDM2_4
+        ));
+        assert_eq!(
+            QueryAdapterInfoType::from_raw(19),
+            Some(QueryAdapterInfoType::QueryColorimetryOverrides)
+        );
+        assert_eq!(
+            QueryAdapterInfoType::from_raw(24),
+            Some(QueryAdapterInfoType::NodePerfData)
+        );
+        assert_eq!(
+            QueryAdapterInfoType::from_raw(25),
+            Some(QueryAdapterInfoType::AdapterPerfData)
+        );
+        assert_eq!(
+            QueryAdapterInfoType::from_raw(26),
+            Some(QueryAdapterInfoType::AdapterPerfDataCaps)
+        );
+        for sig in [NVL_ESC_CLIENT_SIGNATURE, 0x4E56_4458, 0x4E56_474C] {
+            let h = NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: 0x45,
+                client_signature: sig,
+                escape_id: esc_id::KMD_CUDA_QUERY_UVA_RANGE,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            };
+            assert!(h.is_valid_signature());
+        }
     }
 }
 

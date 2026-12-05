@@ -4,7 +4,32 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 0. Latest Status (2026-12-05 — Wave 15 Live RTX 5090 GSP-RM Bring-Up COMPLETE `[H]`)
+## 0. Latest Status (2026-12-05 — Wave 16 Live RTX 5090 UMD Bring-Up COMPLETE `[H]`)
+
+- **Wave 16 Live RTX 5090 (`GB202`, `0x2b85`) UMD Bring-Up (`nvidia-smi` + Live CUDA 13.5 Discovery + WDDM 2.4 + Vulkan ICD Init) COMPLETE (`[H]`, ZERO BSODs, ZERO VM Reboots):**
+  - **Canonical `.sys` (`target/wddm/nvdriver_wddm.sys`, `DriverVer = 12/05/2026,0.5.1.5`, installed as `oem21.inf`):** `111,616` bytes, SHA-256 `d9e2db2a7d27b1ee42920eba7c2b314ee8dd9ec779a1929c836986c459b9d373` (`ntoskrnl.exe` only: **39** imports, `largest_stack: 552`, `simd_instructions: 0`, `0` Rust/clippy warnings, `validate_all.ps1` **6/6 PASS**, `46/46` Rust tests + `7/7` PE gate self-tests).
+  - **Live `nvidia-smi` & `nvml.dll` (`[H]` — `rc = 0`, ZERO `ERR!` cells):**
+    - Unified `\\.\NvAdminDevice` onto `ACTIVE_ADAPTER_CTX.rm_server` with `PASSIVE_LEVEL` `MmCopyVirtualMemory` bounce marshaling (`NVOS54` `0x0500_0024` + `0x2080_1802` -> `0x2080_1823` V2).
+    - Implemented `GspRuntimeSession::forward_rm_control_live` with GSP shadow handles (`0xc2000006`/`0xabcd0080`/`0xabcd2080`) + full `CONTINUATION_RECORD (0x47)` TX/RX framing (live-proven up to 96 KiB `0x2080_a637`) and `D3DKMTEscape` `RM_CONTROL_INLINE (0x0500_002b)` forwarding.
+    - Upgraded miniport to **WDDM 2.4** (`DXGKDDI_INTERFACE_VERSION_WDDM2_4 = 0x9006`, `WDDMVersion = 0x2400`, **64** compile-time `offset_of!`-proven WDDM DDIs) with `DXGKQAITYPE_ADAPTERPERFDATA (25)` (`0x35`-byte packed struct) querying live RTX 5090 silicon temperature from GSP-RM (`NV2080_CTRL_CMD_THERM_POLICY_GET_STATUS` `0x2080_852b`), plus `NV00DE_RUSD (0x00de)` `NOT_SUPPORTED` map fallback (`0x0500_001B`).
+    - Live `nvidia-smi` output: `NVIDIA GeForce RTX 5090 | WDDM | 0% | 29C | P0 | 43W / 575W | 0MiB / 32607MiB | CUDA UMD Version: 13.5` (and live `nvidia-smi -q`: `GPU Current Temp: 28.30–29.40 C`, `GPU Current T.Limit Temp: 61–62 C`, `GPU UUID: GPU-a169f577-172e-bbb9-ce7b-db1b7929cfa2`, `GPU Part Number: 2B85-300-A1`, `GSP Firmware Version: 620.67.01`).
+  - **Live CUDA 13.5 (`nvcuda.dll` -> `nvcuda64.dll` -> `nvdxgdmal64.dll`, `[H]`):**
+    - Populated `UMDRIVERPRIVATE (0xCDF8)` CUDA/NVML fields (`+0x00f0`, `+0x13d7` PCIe bus type, PCI bus/dev/domain, UUID, `+0x1763` WDDM `0x3200`, `+0xb968` 32,607 MiB VRAM, `+0xb998/+0xb99c` Blackwell `0xcec0` class list, UTF-16LE name, branch string) and CUDA KMD escapes (`0x0100_002b`, `0x0100_0113`, `0x0100_0162`, `0x0100_0170`, `0x0100_0171`).
+    - Live verified: `cuInit(0) == 0`, `cuDriverGetVersion == 13050`, `cuDeviceGetCount == 1`, `cuDeviceGetName == "NVIDIA GeForce RTX 5090"`, `cuDeviceTotalMem_v2 == 32607 MiB`, `CC == 12.0`, **`SMs == 170`** (queried live from RTX 5090 GSP-RM via 10.3 KiB `0x2080_121b` over `D3DKMTEscape`), `PCI_BUS == 6`, `VMM == 1`, `UUID == a169f577172ebbb9ce7bdb1b7929cfa2`.
+  - **Live Vulkan ICD (`nvoglv64.dll`, `[H]`):**
+    - Accepted `"NVDX"`/`"NVGL"` client signatures and wired `0x0100_0003`, `0x0100_0057`, `0x0100_0069`, `0x0100_0107`, `0x0200_000c`; `nvoglv64.dll` completes ICD init and loads `nvgpucomp64.dll` cleanly.
+  - **Full Report:** [reports/wave16-live-umd-bringup.md](reports/wave16-live-umd-bringup.md).
+  - **Wave 17 Next Steps:**
+    - Unblock `cuCtxCreate_v2` (currently returns `101` `CUDA_ERROR_INVALID_DEVICE`) via engine/channel table population (`UMDRIVERPRIVATE+0x77ff`), per-client `GSP_RM_ALLOC`/`FREE` shadow handles, and live VidMm/GPFIFO command submission.
+    - Unblock `vk_icdEnumerateAdapterPhysicalDevices` (currently `0` physical devices in `nvoglv64.dll`) and `nvidia-smi` `Bus-Id` reporting (`00000000:06:00.0`).
+  - **Target Device:** `PCI\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1\4&253C4BB5&0&0015` (VFIO RTX 5090, Bus `06:00.0`, active on `oem21.inf` `v0.5.1.5`, stock `621.01` intact on `oem68.inf`, VirtIO GPU `PCI\VEN_1AF4&DEV_1050` active as fallback display).
+  - **One-Command Rollback to Stock `621.01` (`oem68.inf`):**
+    ```powershell
+    pnputil /add-driver "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_20f49c6eb5c9b39b\nv_dispi.inf" /install
+    ```
+    *(Or remove our staged OEM INF via `pnputil /delete-driver oem21.inf /uninstall /force` followed by `pnputil /scan-devices`, then restart `NVDisplay.ContainerLocalSystem`.)*
+
+### Previous Milestone (2026-12-05 — Wave 15 Live RTX 5090 GSP-RM Bring-Up COMPLETE `[H]`, `4d6962b`)
 
 - **Wave 15 Live RTX 5090 (`GB202`, `0x2b85`) Silicon Bring-Up COMPLETE (`[H]`, ZERO BSODs, ZERO VM Reboots):**
   - **Canonical `.sys` (`target/wddm/nvdriver_wddm.sys`, `DriverVer = 12/05/2026,0.4.0.0`, installed as `oem88.inf`):** `102,400` bytes, SHA-256 `5e702c24519bd4d74aa248d4900d6dd379c6adb5597f2c8e4234602b4e6f8a8e` (`ntoskrnl.exe` only: **37** imports, `largest_stack: 552`, `simd_instructions: 0`, `0` Rust/clippy warnings, `validate_all.ps1` **6/6 PASS**, `43/43` Rust tests + `7/7` PE gate self-tests).

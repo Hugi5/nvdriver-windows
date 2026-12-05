@@ -119,6 +119,144 @@ pub const fn nvdm_header_type(hdr: u32) -> u8 {
     ((hdr >> 24) & 0xff) as u8
 }
 
+/// Fixed header byte size of `GSP_RM_CONTROL` (`func::GSP_RM_CONTROL = 0x4c`).
+pub const RM_CONTROL_HEADER_BYTES: usize = 0x28;
+/// Fixed header byte size of `GSP_RM_ALLOC` (`func::GSP_RM_ALLOC = 0x67`).
+pub const RM_ALLOC_HEADER_BYTES: usize = 0x20;
+/// Fixed payload byte size of `FREE` (`func::FREE = 0x0a`).
+pub const FREE_PAYLOAD_BYTES: usize = 0x10;
+
+/// Exact 40-byte `rpc_gsp_rm_control_v03_00` header (`nvdriver` `[A]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmControlHeader {
+    pub client: u32,
+    pub object: u32,
+    pub cmd: u32,
+    pub status: u32,
+    pub params_size: u32,
+}
+
+impl RmControlHeader {
+    pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(Error::BadLength)?;
+        if out.len() < total || self.params_size as usize != params.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        for b in &mut out[..RM_CONTROL_HEADER_BYTES] {
+            *b = core::hint::black_box(0);
+        }
+        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
+        out[0x04..0x08].copy_from_slice(&self.object.to_le_bytes());
+        out[0x08..0x0c].copy_from_slice(&self.cmd.to_le_bytes());
+        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        out[0x10..0x14].copy_from_slice(&self.params_size.to_le_bytes());
+        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+        Ok(total)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        if bytes.len() < RM_CONTROL_HEADER_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        let rd =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let hdr = Self {
+            client: rd(0x00),
+            object: rd(0x04),
+            cmd: rd(0x08),
+            status: rd(0x0c),
+            params_size: rd(0x10),
+        };
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(hdr.params_size as usize)
+            .ok_or(Error::BadLength)?;
+        if total > bytes.len() {
+            return Err(Error::BadLength);
+        }
+        Ok((hdr, &bytes[RM_CONTROL_HEADER_BYTES..total]))
+    }
+}
+
+/// Exact 32-byte `rpc_gsp_rm_alloc_v03_00` header (`nvdriver` `[A]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmAllocHeader {
+    pub client: u32,
+    pub parent: u32,
+    pub object: u32,
+    pub class: u32,
+    pub status: u32,
+    pub params_size: u32,
+}
+
+impl RmAllocHeader {
+    pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let total = RM_ALLOC_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(Error::BadLength)?;
+        if out.len() < total || self.params_size as usize != params.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        for b in &mut out[..RM_ALLOC_HEADER_BYTES] {
+            *b = core::hint::black_box(0);
+        }
+        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
+        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
+        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
+        out[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
+        out[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
+        out[0x14..0x18].copy_from_slice(&self.params_size.to_le_bytes());
+        out[RM_ALLOC_HEADER_BYTES..total].copy_from_slice(params);
+        Ok(total)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        if bytes.len() < RM_ALLOC_HEADER_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        let rd =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let hdr = Self {
+            client: rd(0x00),
+            parent: rd(0x04),
+            object: rd(0x08),
+            class: rd(0x0c),
+            status: rd(0x10),
+            params_size: rd(0x14),
+        };
+        let total = RM_ALLOC_HEADER_BYTES
+            .checked_add(hdr.params_size as usize)
+            .ok_or(Error::BadLength)?;
+        if total > bytes.len() {
+            return Err(Error::BadLength);
+        }
+        Ok((hdr, &bytes[RM_ALLOC_HEADER_BYTES..total]))
+    }
+}
+
+/// Exact 16-byte `FREE` payload (`func::FREE = 0x0a`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreePayload {
+    pub client: u32,
+    pub parent: u32,
+    pub object: u32,
+    pub status: u32,
+}
+
+impl FreePayload {
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < FREE_PAYLOAD_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
+        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
+        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
+        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        Ok(FREE_PAYLOAD_BYTES)
+    }
+}
+
 /// Core `NV_VGPU_MSG_FUNCTION_*` IDs shared by R580 & R620 GSP-RM.
 pub mod func {
     pub const NOP: u32 = 0x00;
@@ -411,6 +549,38 @@ pub fn pack_message_620(
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
     frame[hdr_bytes + RPC_HEADER_BYTES..total].copy_from_slice(payload);
+    Ok((total, elem_count))
+}
+
+/// Packs one R620 MCTP+NVDM RPC frame where `rpc.length` may exceed `RPC_HEADER_BYTES + chunk.len()`
+/// for the primary frame of a multi-record `CONTINUATION_RECORD` (`0x47`) transfer.
+pub fn pack_rpc_chunk_620(
+    frame: &mut [u8],
+    nvdm_type: u8,
+    rpc: &RpcHeader,
+    chunk: &[u8],
+) -> Result<(usize, u32), Error> {
+    let chunk_rpc_len = RPC_HEADER_BYTES
+        .checked_add(chunk.len())
+        .ok_or(Error::BadLength)?;
+    if chunk_rpc_len > RPC_MAX_LENGTH_620 {
+        return Err(Error::BadLength);
+    }
+    let total = MSG_ELEM_HDR_620_NO_ENC
+        .checked_add(chunk_rpc_len)
+        .ok_or(Error::BadLength)?;
+    let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
+    if frame.len() < total {
+        return Err(Error::BufferTooSmall);
+    }
+    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
+    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
+    frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
+    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
+    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    frame[0x10..0x14].copy_from_slice(&(chunk_rpc_len as u32).to_le_bytes());
+    rpc.encode(&mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES])?;
+    frame[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES..total].copy_from_slice(chunk);
     Ok((total, elem_count))
 }
 
@@ -1396,5 +1566,75 @@ mod tests {
         assert_eq!(cmdq_head_reg(0), Some(0x0011_0c00));
         assert_eq!(msgq_head_reg(0), Some(0x0011_0c80));
         assert_eq!(cmdq_head_reg(8), None);
+    }
+
+    #[test]
+    fn wave16_gsp_rm_control_alloc_free_and_continuation_chunk_codecs() {
+        // 1. RmControlHeader (0x28 B) roundtrip
+        let ctrl_hdr = RmControlHeader {
+            client: 0xc200_0006,
+            object: 0xabcd_2080,
+            cmd: 0x2080_121b,
+            status: 0,
+            params_size: 8,
+        };
+        let params = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut wire = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        let total = ctrl_hdr.encode(&params, &mut wire).unwrap();
+        assert_eq!(total, RM_CONTROL_HEADER_BYTES + 8);
+        let (dec_hdr, dec_params) = RmControlHeader::decode(&wire[..total]).unwrap();
+        assert_eq!(dec_hdr, ctrl_hdr);
+        assert_eq!(dec_params, &params);
+
+        // 2. RmAllocHeader (0x20 B) + FreePayload (0x10 B) roundtrip
+        let alloc_hdr = RmAllocHeader {
+            client: 0xc200_0006,
+            parent: 0xabcd_0080,
+            object: 0xabcd_2080,
+            class: 0x2080,
+            status: 0,
+            params_size: 4,
+        };
+        let mut awire = [0u8; RM_ALLOC_HEADER_BYTES + 4];
+        let atotal = alloc_hdr
+            .encode(&[0xaa, 0xbb, 0xcc, 0xdd], &mut awire)
+            .unwrap();
+        assert_eq!(atotal, RM_ALLOC_HEADER_BYTES + 4);
+        let (dec_a, dec_ap) = RmAllocHeader::decode(&awire).unwrap();
+        assert_eq!(dec_a, alloc_hdr);
+        assert_eq!(dec_ap, &[0xaa, 0xbb, 0xcc, 0xdd]);
+
+        let fp = FreePayload {
+            client: 0xc200_0006,
+            parent: 0xabcd_0080,
+            object: 0xabcd_2080,
+            status: 0,
+        };
+        let mut fwire = [0u8; FREE_PAYLOAD_BYTES];
+        assert_eq!(fp.encode(&mut fwire).unwrap(), FREE_PAYLOAD_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(fwire[0..4].try_into().unwrap()),
+            0xc200_0006
+        );
+        assert_eq!(
+            u32::from_le_bytes(fwire[8..12].try_into().unwrap()),
+            0xabcd_2080
+        );
+
+        // 3. pack_rpc_chunk_620 preserves total rpc.length across split continuation chunks
+        let rpc = RpcHeader::request(func::GSP_RM_CONTROL, 0x18000, 1, 0);
+        let chunk = [0x5au8; 64];
+        let mut frame = [0u8; MSG_PAGE_BYTES];
+        let (flen, pages) = pack_rpc_chunk_620(&mut frame, NVDM_TYPE_RM_RPC, &rpc, &chunk).unwrap();
+        assert_eq!(pages, 1);
+        assert_eq!(
+            flen,
+            MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + chunk.len()
+        );
+        let (nvdm_t, raw) = unpack_raw_620(&frame[..flen], false).unwrap();
+        assert_eq!(nvdm_t, NVDM_TYPE_RM_RPC);
+        let dec_rpc = RpcHeader::decode(raw).unwrap();
+        assert_eq!(dec_rpc.length, 0x18000 + RPC_HEADER_BYTES as u32);
+        assert_eq!(&raw[RPC_HEADER_BYTES..], &chunk);
     }
 }

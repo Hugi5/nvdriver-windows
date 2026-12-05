@@ -8,6 +8,7 @@ EXPORTS
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
+    IoGetCurrentProcess
     IoGetDeviceObjectPointer
     IofCallDriver
     IofCompleteRequest
@@ -23,6 +24,7 @@ EXPORTS
     KeReleaseSpinLockFromDpcLevel
     KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
+    MmCopyVirtualMemory
     MmFreeContiguousMemory
     MmFreeContiguousMemorySpecifyCache
     MmGetPhysicalAddress

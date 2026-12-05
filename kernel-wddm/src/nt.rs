@@ -369,9 +369,20 @@ unsafe extern "system" {
 
     pub fn IoAllocateIrp(stack_size: i8, charge_quota: u8) -> *mut Irp;
     pub fn IoFreeIrp(irp: *mut Irp);
+    pub fn IoGetCurrentProcess() -> Pvoid;
     pub fn IofCallDriver(device_object: *mut DeviceObject, irp: *mut Irp) -> NtStatusRaw;
     pub fn IofCompleteRequest(irp: *mut Irp, priority_boost: i8);
     pub fn ObfDereferenceObject(object: Pvoid);
+
+    pub fn MmCopyVirtualMemory(
+        source_process: Pvoid,
+        source_address: *const u8,
+        target_process: Pvoid,
+        target_address: *mut u8,
+        buffer_size: usize,
+        previous_mode: u8,
+        return_size: *mut usize,
+    ) -> NtStatusRaw;
 
     pub fn IoCreateDevice(
         driver_object: *mut DriverObject,
@@ -477,6 +488,81 @@ unsafe extern "system" {
 #[link(name = "ntoskrnl")]
 unsafe extern "C" {
     pub fn DbgPrintEx(component_id: u32, level: u32, format: *const u8, ...) -> NtStatusRaw;
+}
+
+const USER_VA_MIN: u64 = 0x0000_0000_0001_0000;
+const USER_VA_MAX: u64 = 0x0000_7FFF_FFFF_0000;
+
+/// Checks whether `[user_va, user_va + len)` lies strictly inside canonical x64 user space.
+#[inline]
+pub fn is_valid_user_range(user_va: u64, len: usize) -> bool {
+    if len == 0 || user_va < USER_VA_MIN {
+        return false;
+    }
+    match user_va.checked_add(len as u64) {
+        Some(end) => end <= USER_VA_MAX,
+        None => false,
+    }
+}
+
+/// Safely copies `dst.len()` bytes from the current process's user-mode address `user_va` into
+/// kernel memory using `ntoskrnl!MmCopyVirtualMemory` (internal SEH, zero BSOD risk).
+/// Must be called at `PASSIVE_LEVEL`.
+#[inline(never)]
+pub unsafe fn copy_from_user(user_va: u64, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if unsafe { KeGetCurrentIrql() } != 0 || !is_valid_user_range(user_va, dst.len()) {
+        return false;
+    }
+    let proc_ptr = unsafe { IoGetCurrentProcess() };
+    if proc_ptr.is_null() {
+        return false;
+    }
+    let mut copied: usize = 0;
+    let st = unsafe {
+        MmCopyVirtualMemory(
+            proc_ptr,
+            user_va as *const u8,
+            proc_ptr,
+            dst.as_mut_ptr(),
+            dst.len(),
+            0, // KernelMode (bounds already enforced above; internal SEH guards user VA)
+            &mut copied,
+        )
+    };
+    st >= 0 && copied == dst.len()
+}
+
+/// Safely copies `src.len()` bytes from kernel memory into the current process's user-mode
+/// address `user_va` using `ntoskrnl!MmCopyVirtualMemory` (internal SEH, zero BSOD risk).
+/// Must be called at `PASSIVE_LEVEL`.
+#[inline(never)]
+pub unsafe fn copy_to_user(user_va: u64, src: &[u8]) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    if unsafe { KeGetCurrentIrql() } != 0 || !is_valid_user_range(user_va, src.len()) {
+        return false;
+    }
+    let proc_ptr = unsafe { IoGetCurrentProcess() };
+    if proc_ptr.is_null() {
+        return false;
+    }
+    let mut copied: usize = 0;
+    let st = unsafe {
+        MmCopyVirtualMemory(
+            proc_ptr,
+            src.as_ptr(),
+            proc_ptr,
+            user_va as *mut u8,
+            src.len(),
+            0,
+            &mut copied,
+        )
+    };
+    st >= 0 && copied == src.len()
 }
 
 #[link(name = "hal")]

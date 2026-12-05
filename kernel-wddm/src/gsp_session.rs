@@ -32,15 +32,15 @@ use nv_win_core::gpu::gsp_boot::{
 use nv_win_core::gpu::gsp_image::GspElfImage;
 use nv_win_core::gpu::gsp_live::{ConfidentialComputeState, LibosLogCursor, NV_PFB_PRI_MMU_CC_CTL};
 use nv_win_core::gpu::gsp_rpc::{
-    event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, unpack_raw_620, BootPhase,
-    GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, RpcHeader, GMCAPI_HEADER_BYTES,
+    event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, pack_rpc_chunk_620, unpack_raw_620,
+    BootPhase, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, RpcHeader, GMCAPI_HEADER_BYTES,
     MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
 };
 use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
-use nv_win_core::rmapi::{dispatch_escape_with_gsp, GspRpcForwarder, RmServer};
+use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
 /// Per-queue shared memory size (`256 KiB` = 1 header page + 63 ring pages of 4 KiB).
 const GSP_QUEUE_BYTES: u64 = 0x4_0000;
@@ -150,6 +150,7 @@ pub struct GspRuntimeSession {
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
+    pub internal_subdevice: u32,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -180,7 +181,7 @@ pub struct GspRuntimeSession {
     pub image_run_count: usize,
     pub page_runs: [PageRun; MAX_IMAGE_RUNS],
     pub scratch: [u8; SCRATCH_BYTES],
-    pub wire_buf: [u8; 2048],
+    pub wire_buf: [u8; 131_072],
 }
 
 impl GspRuntimeSession {
@@ -1698,14 +1699,59 @@ impl GspRuntimeSession {
         // ready without legacy R580 `GET_GSP_STATIC_INFO (0x41)` / `GSP_INIT_POST_OBJGPU (0x4a)`.
         self.phase = BootPhase::Ready;
         self.ready = true;
+        self.internal_subdevice = self.static_info.internal_subdevice;
         klog::record(
             b"GspReady",
             self.static_info.fb_length,
             u64::from(self.static_info.internal_client),
-            u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_LO)),
-            u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
+            u64::from(self.static_info.internal_device),
+            u64::from(self.internal_subdevice),
         );
         Ok(())
+    }
+
+    /// Helper that encodes `self.wire_buf[..len]` as one or more R620 `NVDM_TYPE_RM_RPC` (`0x25`)
+    /// frames (using `CONTINUATION_RECORD` `0x47` when `len > 60 KiB`) and enqueues them onto `cmdq`.
+    #[inline(never)]
+    fn push_wire_rpc(
+        &mut self,
+        bar0: Option<&mut MappedBar0>,
+        function: u32,
+        len: usize,
+    ) -> Result<u32, NvStatus> {
+        const MAX_CHUNK: usize = 60 * 1024;
+        let start_seq = self.rpc_seq;
+        let first_take = len.min(MAX_CHUNK);
+        let first_seq = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        let first_hdr = RpcHeader::request(function, first_take as u32, first_seq, 0);
+        let (total, pages) = pack_rpc_chunk_620(
+            &mut self.scratch,
+            NVDM_TYPE_RM_RPC,
+            &first_hdr,
+            &self.wire_buf[..first_take],
+        )
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let mut bar0_opt = bar0;
+        self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), total, pages)?;
+
+        let mut off = first_take;
+        while off < len {
+            let take = (len - off).min(MAX_CHUNK);
+            let cseq = self.rpc_seq;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            let chdr = RpcHeader::request(func::CONTINUATION_RECORD, take as u32, cseq, 0);
+            let (ctotal, cpages) = pack_rpc_chunk_620(
+                &mut self.scratch,
+                NVDM_TYPE_RM_RPC,
+                &chdr,
+                &self.wire_buf[off..off + take],
+            )
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+            self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), ctotal, cpages)?;
+            off += take;
+        }
+        Ok(start_seq)
     }
 
     /// Helper that encodes `self.wire_buf[..len]` as an R620 `NVDM_TYPE_GMCAPI` (`0x26`) command
@@ -1771,8 +1817,171 @@ impl GspRuntimeSession {
         Err(NvStatus::TIMEOUT)
     }
 
-    /// Dispatches a WDDM escape through `RmServer`, forwarding unhandled flat RM controls over
-    /// the live `GB202` GSP-RM ring when `self.ready` is true.
+    /// Forwards one flat `NV0080` or `NV2080` RM control live to RTX 5090 GSP-RM using the
+    /// internal GSP shadow handles `(internal_client, internal_device / internal_subdevice)`.
+    #[inline(never)]
+    pub fn forward_rm_control_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
+        if !self.ready || self.static_info.internal_client == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let target_obj = match cmd >> 16 {
+            0x0080 => self.static_info.internal_device,
+            0x2080 => self.internal_subdevice,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
+        if target_obj == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > self.wire_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let req_hdr = RmControlHeader {
+            client: self.static_info.internal_client,
+            object: target_obj,
+            cmd,
+            status: 0,
+            params_size: params.len() as u32,
+        };
+        // Encode directly into a NonPagedPool scratch slice via `wire_buf` without growing stack.
+        let encoded_len = {
+            let mut hdr_bytes = [0u8; RM_CONTROL_HEADER_BYTES];
+            hdr_bytes[0x00..0x04].copy_from_slice(&req_hdr.client.to_le_bytes());
+            hdr_bytes[0x04..0x08].copy_from_slice(&req_hdr.object.to_le_bytes());
+            hdr_bytes[0x08..0x0c].copy_from_slice(&req_hdr.cmd.to_le_bytes());
+            hdr_bytes[0x0c..0x10].copy_from_slice(&0u32.to_le_bytes());
+            hdr_bytes[0x10..0x14].copy_from_slice(&req_hdr.params_size.to_le_bytes());
+            self.wire_buf[..RM_CONTROL_HEADER_BYTES].copy_from_slice(&hdr_bytes);
+            self.wire_buf[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+            total
+        };
+        let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
+        let dl = now_us().saturating_add(500_000);
+        let mut got_primary = false;
+        let mut expected_total = 0usize;
+        let mut received = 0usize;
+        while now_us() < dl {
+            let left = dl.saturating_sub(now_us());
+            match self.recv_msg_620(bar0, left.min(25_000))? {
+                None => {}
+                Some(Msg620::Rpc(rpc, plen))
+                    if !got_primary
+                        && rpc.function == func::GSP_RM_CONTROL
+                        && rpc.sequence == seq =>
+                {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    if rpc.rpc_result != 0 {
+                        return Ok(NvStatus(rpc.rpc_result));
+                    }
+                    if plen < RM_CONTROL_HEADER_BYTES || pstart + plen > self.scratch.len() {
+                        return Err(NvStatus::INVALID_DATA);
+                    }
+                    let rep_psize = u32::from_le_bytes(
+                        self.scratch[pstart + 0x10..pstart + 0x14]
+                            .try_into()
+                            .unwrap(),
+                    ) as usize;
+                    expected_total = RM_CONTROL_HEADER_BYTES
+                        .checked_add(rep_psize)
+                        .ok_or(NvStatus::INVALID_DATA)?;
+                    if expected_total > self.wire_buf.len() {
+                        return Err(NvStatus::INVALID_DATA);
+                    }
+                    let take = plen.min(expected_total);
+                    self.wire_buf[..take].copy_from_slice(&self.scratch[pstart..pstart + take]);
+                    received = take;
+                    got_primary = true;
+                    if received >= expected_total {
+                        let (rep_hdr, rep_params) =
+                            RmControlHeader::decode(&self.wire_buf[..received])
+                                .map_err(|_| NvStatus::INVALID_DATA)?;
+                        let copy_len = rep_params.len().min(params.len());
+                        params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
+                        return Ok(NvStatus(rep_hdr.status));
+                    }
+                }
+                Some(Msg620::Rpc(rpc, plen))
+                    if got_primary && rpc.function == func::CONTINUATION_RECORD =>
+                {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    if pstart + plen > self.scratch.len() {
+                        return Err(NvStatus::INVALID_DATA);
+                    }
+                    let rem = expected_total.saturating_sub(received);
+                    let take = plen.min(rem);
+                    self.wire_buf[received..received + take]
+                        .copy_from_slice(&self.scratch[pstart..pstart + take]);
+                    received += take;
+                    if received >= expected_total {
+                        let (rep_hdr, rep_params) =
+                            RmControlHeader::decode(&self.wire_buf[..received])
+                                .map_err(|_| NvStatus::INVALID_DATA)?;
+                        let copy_len = rep_params.len().min(params.len());
+                        params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
+                        return Ok(NvStatus(rep_hdr.status));
+                    }
+                }
+                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let mut seq_host = LiveSequencerHost {
+                        bar0,
+                        saved: [0; REG_SAVE_AREA_LEN],
+                    };
+                    let _ = gsp_sequencer::execute_rpc_sequencer(
+                        &mut seq_host,
+                        &self.scratch[pstart..pstart + plen],
+                    );
+                }
+                _ => {}
+            }
+        }
+        Err(NvStatus::TIMEOUT)
+    }
+
+    /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
+    /// from the live RTX 5090 GSP-RM via `NV2080_CTRL_CMD_THERM_POLICY_GET_STATUS` (`0x2080_852b`,
+    /// `0xcfc` B). Uses caller-provided NonPagedPool `params_buf` to keep stack usage minimal.
+    #[inline(never)]
+    pub unsafe fn query_live_temp_deci_c(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params_buf: &mut [u8],
+    ) -> Option<u32> {
+        const THERM_POLICY_STATUS_CMD: u32 = 0x2080_852b;
+        const THERM_POLICY_STATUS_LEN: usize = 0xcfc;
+        const TJMAX_24_8: i32 = 90 * 256; // 90.0 C GB202 TjMax (T.Limit reference)
+
+        if !self.ready || params_buf.len() < THERM_POLICY_STATUS_LEN {
+            return None;
+        }
+        let buf = &mut params_buf[..THERM_POLICY_STATUS_LEN];
+        zero_bytes(buf);
+        buf[0..4].copy_from_slice(&0x3u32.to_le_bytes());
+        match self.forward_rm_control_live(bar0, THERM_POLICY_STATUS_CMD, buf) {
+            Ok(NvStatus::OK) => {
+                let t_limit_24_8 = i32::from_le_bytes(buf[0x2e0..0x2e4].try_into().unwrap());
+                if t_limit_24_8 <= 0 || t_limit_24_8 > 100 * 256 {
+                    return None;
+                }
+                let temp_24_8 = TJMAX_24_8.saturating_sub(t_limit_24_8);
+                let deci_c = ((i64::from(temp_24_8) * 10 + 128) / 256).clamp(0, 1250) as u32;
+                Some(deci_c)
+            }
+            _ => None,
+        }
+    }
+
+    /// Dispatches a WDDM escape through `RmServer`, forwarding flat `NV0080`/`NV2080`
+    /// `RM_CONTROL_INLINE` (`0x0500_002b`) controls directly over the live `GB202` GSP-RM ring
+    /// using GSP's pre-allocated shadow handles and multi-record `CONTINUATION_RECORD` framing.
     #[inline(never)]
     pub unsafe fn dispatch_escape(
         &mut self,
@@ -1781,36 +1990,63 @@ impl GspRuntimeSession {
         identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
-        if self.ready {
-            let mut fwd = LiveGspForwarder {
-                session: self,
-                bar0,
-            };
-            dispatch_escape_with_gsp(rm_server, identity, Some(&mut fwd), buf)
-        } else {
-            dispatch_escape_with_gsp(rm_server, identity, None, buf)
-        }
-    }
-}
+        use nv_win_abi::wddm::{
+            esc_id, NvlEscapeHeader, RmControlInlineHeader, NVL_ESC_HEADER_BYTES,
+            NVL_ESC_STATUS_SUCCESS,
+        };
+        use nv_win_abi::Wire;
+        use nv_win_core::gpu::gsp_pointer_controls;
+        use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
 
-/// Live `GspRpcForwarder` backed by `GspRuntimeSession` on RTX 5090 hardware.
-struct LiveGspForwarder<'a> {
-    session: &'a mut GspRuntimeSession,
-    bar0: &'a mut MappedBar0,
-}
-
-impl GspRpcForwarder for LiveGspForwarder<'_> {
-    fn forward_rpc(&mut self, function: u32, payload: &mut [u8]) -> Result<NvStatus, NvStatus> {
-        match function {
-            // Keep Windows-handle alloc/free/DMA-map escapes locally authoritative in `RmServer`
-            // until full Windows-to-GSP handle shadow tables are wired; forward unhandled flat
-            // `GSP_RM_CONTROL` payloads live over the R620 GSP-RM ring.
-            func::GSP_RM_ALLOC | func::FREE | func::MAP_MEMORY_DMA | func::UNMAP_MEMORY_DMA => {
-                Ok(NvStatus::OK)
+        if self.ready && buf.len() >= NVL_ESC_HEADER_BYTES {
+            if let Ok(hdr) = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES]) {
+                let total_size = hdr.size as usize;
+                if hdr.is_valid_signature()
+                    && hdr.escape_id == esc_id::RM_CONTROL_INLINE
+                    && total_size >= NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE
+                    && total_size <= buf.len()
+                {
+                    let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
+                    if let Ok(mut ch) =
+                        RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
+                    {
+                        let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
+                        let is_cpu_local = matches!(
+                            ch.cmd,
+                            0x0080_0289 // unlock caps
+                                | 0x2080_0142 // CPU-side timer/OS info
+                                | 0x2080_0406 // TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
+                        );
+                        let need = RmControlInlineHeader::SIZE
+                            .checked_add(ch.params_size as usize)
+                            .unwrap_or(usize::MAX);
+                        if !is_cpu_local
+                            && need <= payload.len()
+                            && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                        {
+                            let params = &mut payload[RmControlInlineHeader::SIZE..need];
+                            match self.forward_rm_control_live(bar0, ch.cmd, params) {
+                                Ok(st) => {
+                                    ch.status = st.0;
+                                    let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                                    buf[0x2c..0x30]
+                                        .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                                    return Ok(total_size);
+                                }
+                                Err(NvStatus::NOT_SUPPORTED) => {}
+                                Err(e) => {
+                                    ch.status = e.0;
+                                    let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                                    buf[0x2c..0x30]
+                                        .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                                    return Ok(total_size);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            _ => self
-                .session
-                .send_live_rpc(self.bar0, function, payload, 150_000),
         }
+        dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
 }

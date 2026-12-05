@@ -8,6 +8,7 @@
 use crate::sync::SpinLock;
 
 pub const IOCTL_NV_ADMIN_READ_KLOG: u32 = 0x08DE_00F0;
+pub const IOCTL_NV_ADMIN_CLEAR_KLOG: u32 = 0x08DE_00F4;
 
 const KLOG_CAP: usize = 16384;
 
@@ -24,6 +25,12 @@ static mut KLOG: KlogBuf = KlogBuf {
 
 pub unsafe fn init() {
     unsafe { KLOG_LOCK.init() };
+    clear();
+}
+
+/// Resets the kernel diagnostic log buffer so targeted live traces start clean.
+#[inline(never)]
+pub fn clear() {
     let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
     unsafe {
         KLOG.len = 0;

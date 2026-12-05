@@ -7,7 +7,7 @@ Reference baselines:
 - **R620 TCC:** NVIDIA `621.14` (Hopper / Blackwell DC / Rubin)
 - **R580 WDDM/TCC:** NVIDIA `582.78` & `582.99` (Maxwell / Pascal / Volta V100)
 
-For the series-level matrix and roadmap, see [README.md](../README.md). For the Waves 8–13 offline parity audit, see [reports/rea-waves-8-13-offline-parity.md](../reports/rea-waves-8-13-offline-parity.md). For the Wave 15 live RTX 5090 silicon bring-up report, see [reports/wave15-live-rtx5090-bringup.md](../reports/wave15-live-rtx5090-bringup.md).
+For the series-level matrix and roadmap, see [README.md](../README.md). For the Waves 8–13 offline parity audit, see [reports/rea-waves-8-13-offline-parity.md](../reports/rea-waves-8-13-offline-parity.md). For the live RTX 5090 silicon bring-up reports, see [reports/wave15-live-rtx5090-bringup.md](../reports/wave15-live-rtx5090-bringup.md) and [reports/wave16-live-umd-bringup.md](../reports/wave16-live-umd-bringup.md).
 
 ---
 
@@ -26,38 +26,38 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 | **Hopper** | `0x18` | GH100 (H100, H200) | GSP-RM (`gsp_ga10x.bin`) | V3 | *Offline WPR2 + GMMU V3 + NVLink `[V]`; live silicon pending* |
 | **Ada Lovelace** | `0x19` | AD102–AD107 (L4, L40/L40S, RTX 4060–4090, RTX 6000 Ada) | GSP-RM (`gsp_ga10x.bin`) | V2 | *Offline `ga10x_gsp` + `ada_tensor_unlock` `[V]`; live silicon pending* |
 | **Blackwell 1** | `0x1a` | GB100, GB102, GB10B (B100, B200, GB200) | GSP-RM (`gsp_ga10x.bin`) | V3 | *Offline WPR2 + FSP CoT + GMMU V3 `[V]`; live silicon pending* |
-| **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5050–5090, RTX PRO Blackwell) | GSP-RM (`620.x` / `580` compat) | V3 | **Wave 15 Live Silicon Verified `[H]` (`0x2b85` RTX 5090):** Full R620 FSP CoT -> GSP-FMC -> WPR2 -> `GMCAPI_CMD_GSP_INIT` (`NV_OK`, `32,607` MiB) -> `GspReady`, clean `GMCAPI_CMD_GSP_UNLOAD` + zero-SBR re-boot, live `\\.\NvAdminDevice` & `D3DKMTEscape` 100% pass; UMD workloads (NVML/CUDA/Vulkan/D3D) are Wave 16 |
+| **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5050–5090, RTX PRO Blackwell) | GSP-RM (`620.x` / `580` compat) | V3 | **Wave 16 Live Silicon Verified `[H]` (`0x2b85` RTX 5090):** WDDM 2.4 (`v0.5.1.5`), full R620 GSP-RM boot & clean unload, live `nvidia-smi` (`rc=0`, zero `ERR!`, `28–29 C`, `41–43W / 575W`, `0MiB / 32607MiB`), live CUDA 13.5 discovery (`cuInit=0`, `CC 12.0`, `170` SMs live from GSP-RM), and Vulkan `nvoglv64.dll` ICD init; CUDA context/kernel launch & Vulkan device enum are Wave 17 |
 | **Rubin** | `0x1c` | GR100 | GSP-RM (`620.x`) | V3 | *Offline chip decode + `.fwsignature_gr10x` + GMMU V3 `[V]`; live silicon pending* |
 
 ---
 
-## Subsystem Status (Waves 1–15)
+## Subsystem Status (Waves 1–16)
 
 | Subsystem | Status | Evidence | Notes |
 |---|---|---|---|
 | Repo layout & clean-room policy | **Done** | `[V]` | 1:1 mirror of `nvdriver` layout; zero proprietary artifacts in git |
-| PE32+ `.sys` build & kernel hygiene gate | **Done** | `[V][H]` | `tools/validate_all.ps1` + `tools/check_kernel_module.py` (`102,400` B, `largest_stack: 552`, `simd_instructions: 0`, `ntoskrnl.exe` only: 37 imports, `43/43` Rust tests) |
-| `nv-win-abi` wire/WDDM/Escape codecs | **Wave 15** | `[A][O][V][H]` | Exact `0x608` B WDDM 3.3 `DRIVER_INITIALIZATION_DATA` (`0x11007`), `0x30` B `NvlEscapeHeader`, `NvAdminEnumAdapters` (`0x08DE0004`) + `NvAdminIoctlHeader` (`0x08DE0008`), live-verified `KmdAdapterInfo`, `KmdVramMemoryInfo`, `UMDRIVERPRIVATE` (`0xCDF8`/`0x040D`) |
-| `nv-win-core` GSP-RM (`GB202`) & Pre-GSP (`GM200`/`GP102`/`GV100`) | **Wave 15** | `[A][V][H]` | Live RTX 5090 R620 FSP CoT -> GSP-FMC -> WPR2 -> `GMCAPI_CMD_GSP_INIT` (`NV_OK`, TLV decode) -> `GspReady` + clean `GMCAPI_CMD_GSP_UNLOAD` `[H]`; offline Pre-GSP Devinit/MC/ACR/PMU/GR `[V]` |
-| `nv-win-core` VidMm/GMMU/VidSch/Display/Video | **Wave 12** | `[A][V]` | GMMU Ver1/2/3, HwQueue, GPFIFO, `SyncTimeline`, RC/TDR, 4-head Display/DCB/EDID/DP-AUX/VRR/HDCP/MPO3, NVDEC/NVENC (unlimited sessions)/OFA/NVJPG (offline `[V]`; live UMD backing is Wave 16) |
-| `nv-win-core` RM server & CUDA/NVML/NVAPI controls | **Wave 15** | `[A][V][H]` | Live `\\.\NvAdminDevice` + `D3DKMTEscape` 19 RM controls + live GSP `32,607` MiB VRAM telemetry `[H]`; full Windows-to-GSP handle shadow table for stock `nvidia-smi` is Wave 16 |
-| `kernel-wddm` WDDM 3.3 miniport (`nvdriver_wddm.sys`) | **Wave 15** | `[A][V][H]` | **56** compile-time `offset_of!`-proven WDDM 3.3 DDIs, real `DXGKRNL_INTERFACE`, NT spinlock IRQL guards, coherent DMA, `pci.sys` V2 SBR recovery, DriverStore firmware loader, `\Device\NvAdminDevice` live verified `[H]` |
-| Live RTX 5090 Wire Probe (`tools/live_wire_probe`) | **Wave 15** | `[O][V][H]` | 100% live pass against both stock `621.01` (`[O]`, Wave 14) and `nvdriver_wddm.sys` `v0.4.0.0` (`[H]`, Wave 15; `reports/wave15-live-rtx5090-bringup.md`) |
+| PE32+ `.sys` build & kernel hygiene gate | **Done** | `[V][H]` | `tools/validate_all.ps1` + `tools/check_kernel_module.py` (`111,616` B, `largest_stack: 552`, `simd_instructions: 0`, `ntoskrnl.exe` only: 39 imports, `46/46` Rust tests) |
+| `nv-win-abi` wire/WDDM/Escape codecs | **Wave 16** | `[A][O][V][H]` | WDDM 2.4/3.3 `DRIVER_INITIALIZATION_DATA`, `0x30` B `NvlEscapeHeader` (`"NV**"`/`"NVDX"`/`"NVGL"`), `NvAdminEnumAdapters` (`0x08DE0004`) + `NvAdminIoctlHeader` (`0x08DE0008`), live-verified CUDA/Vulkan/NVML escapes & `UMDRIVERPRIVATE` (`0xCDF8`/`0x040D`) |
+| `nv-win-core` GSP-RM (`GB202`) & Pre-GSP (`GM200`/`GP102`/`GV100`) | **Wave 16** | `[A][V][H]` | Live RTX 5090 R620 GSP-RM boot -> `GspReady`, live `GSP_RM_CONTROL` + `CONTINUATION_RECORD (0x47)` TX/RX up to 96 KiB, live `0x2080_852b` thermal & `0x2080_121b` SM query, clean `GMCAPI_CMD_GSP_UNLOAD` `[H]`; offline Pre-GSP `[V]` |
+| `nv-win-core` VidMm/GMMU/VidSch/Display/Video | **Wave 12** | `[A][V]` | GMMU Ver1/2/3, HwQueue, GPFIFO, `SyncTimeline`, RC/TDR, 4-head Display/DCB/EDID/DP-AUX/VRR/HDCP/MPO3, NVDEC/NVENC (unlimited sessions)/OFA/NVJPG (offline `[V]`; live UMD submission is Wave 17) |
+| `nv-win-core` RM server & CUDA/NVML/NVAPI controls | **Wave 16** | `[A][V][H]` | Live `nvidia-smi` (`rc=0`, zero `ERR!`) + live CUDA 13.5 `cuInit`/`cuDevice*` (`170` SMs, `32,607` MiB, `PCI_BUS=6`) + `nvoglv64.dll` ICD init `[H]` |
+| `kernel-wddm` WDDM 2.4/3.3 miniport (`nvdriver_wddm.sys`) | **Wave 16** | `[A][V][H]` | **64** compile-time `offset_of!`-proven WDDM DDIs, WDDM 2.4 (`0x9006`/`0x2400`), `DXGKQAITYPE_ADAPTERPERFDATA` live GSP-RM temp, `MmCopyVirtualMemory` NVOS54 marshaling, `pci.sys` V2 SBR recovery, `\Device\NvAdminDevice` live verified `[H]` |
+| Live RTX 5090 UMD Bring-Up (`nvidia-smi` / CUDA / Vulkan) | **Wave 16** | `[O][V][H]` | Live verified on `nvdriver_wddm.sys` `v0.5.1.5` (`[H]`, `reports/wave16-live-umd-bringup.md`) |
 
 ---
 
 ## Verified Windows Workloads & Subsystem Parity
 
-*(Wave 15 live silicon bring-up `[H]` verified `nvdriver_wddm.sys` `v0.4.0.0` end-to-end on VFIO RTX 5090 through `GspReady`, clean `GMCAPI_CMD_GSP_UNLOAD`, and `tools/live_wire_probe`. Full stock UMD workloads below remain Wave 16.)*
+*(Wave 16 live silicon bring-up `[H]` verified `nvdriver_wddm.sys` `v0.5.1.5` on VFIO RTX 5090 with live `nvidia-smi` (zero `ERR!`), live CUDA 13.5 device discovery (`cuInit=0`, `CC 12.0`, `170` SMs), and Vulkan `nvoglv64.dll` ICD initialization. CUDA context/kernel execution & Vulkan physical device enumeration are Wave 17.)*
 
 | Subsystem / Workload | Verification Scope | Result vs. Stock NVIDIA Windows Driver |
 |---|---|---|
-| **WDDM Miniport & GSP-RM Bring-Up (`nvdriver_wddm.sys`)** | `DriverEntry`, `DxgkInitialize`, BAR0/1/2, FSP CoT, WPR2, R620 `GMCAPI_CMD_GSP_INIT` -> `GspReady`, clean `GMCAPI_CMD_GSP_UNLOAD`, zero-SBR re-boot, `pci.sys` V2 SBR fallback | **Live Verified `[H]`** on RTX 5090 (`v0.4.0.0`, `oem88.inf`, `Status: OK`, `0` BSODs) |
-| **Wire Surface (`\\.\NvAdminDevice` & `D3DKMTEscape`)** | `0x08DE0004`, `0x08DE0008`, 19 RM controls, KMD/Common escapes, `UMDRIVERPRIVATE (0xCDF8)`, live `32,607` MiB VRAM | **Live Verified `[H]`** (`tools/live_wire_probe` 100% pass on RTX 5090) |
-| **NVML / `nvidia-smi` & Telemetry** | Clocks, power, thermals, VRAM, utilization, PCIe link telemetry | *Offline replay `[V]`; `nvidia-smi` connects to `\\.\NvAdminDevice` on live RTX 5090 `[H]` but full `nvidia-smi -q` requires Wave 16 handle shadow table + remaining NVML RM controls* |
-| **CUDA & AI Compute** | CUDA parity suite, PyTorch, `llama.cpp`, NVENC/NVDEC | *Offline replay `[V]`; live UMD execution is Wave 16* |
-| **Windows Desktop (WDDM VidPn / DWM)** | DCB connector enumeration, EDID, multi-monitor modesetting, HDR, VRR/G-Sync | *Offline multi-monitor 4K VRR/MPO3 `[V]`; live monitor output is Wave 16* |
-| **3D Graphics & Gaming** | Direct3D 11/12, Vulkan, OpenGL user-mode layers + WDDM `VidMm`/`VidSch` | *Offline dual R620/R580 UMD handshakes `[V]`; live Vulkan/D3D12 ICD & command submission is Wave 16* |
+| **WDDM 2.4 Miniport & GSP-RM Bring-Up (`nvdriver_wddm.sys`)** | `DriverEntry`, `DxgkInitialize (0x9006)`, BAR0/1/2, FSP CoT, WPR2, R620 `GMCAPI_CMD_GSP_INIT` -> `GspReady`, `ADAPTERPERFDATA` live temp, clean `GMCAPI_CMD_GSP_UNLOAD`, `pci.sys` V2 SBR fallback | **Live Verified `[H]`** on RTX 5090 (`v0.5.1.5`, `oem21.inf`, `Status: OK`, `0` BSODs) |
+| **Wire Surface (`\\.\NvAdminDevice` & `D3DKMTEscape`)** | `0x08DE0004`, `0x08DE0008`, live `GSP_RM_CONTROL` (`NVOS54` + inline `0x0500_002b`) + `0x47` continuations, CUDA/Vulkan KMD escapes, `UMDRIVERPRIVATE (0xCDF8)` | **Live Verified `[H]`** on RTX 5090 |
+| **NVML / `nvidia-smi` & Telemetry** | `nvidia-smi` & `nvidia-smi -q`: live GPU temp (`28–29 C`), `T.Limit`, power (`41–43W / 575W`), `P0`, VRAM (`0MiB / 32607MiB`), UUID, Part Number, GSP `620.67.01` | **Live Verified `[H]`** (`rc = 0`, **zero `ERR!` cells**; minor `Bus-Id` `00:00.0` polish pending) |
+| **CUDA & AI Compute (`nvcuda64.dll`, CUDA 13.5)** | `cuInit=0`, `cuDriverGetVersion=13050`, `cuDeviceGetCount=1`, `NVIDIA GeForce RTX 5090`, `32607 MiB`, `CC 12.0`, `170` SMs live from GSP-RM, `PCI_BUS=6`, `VMM=1` | **Discovery Live Verified `[H]`** (`cuCtxCreate_v2=101` + kernel execution are Wave 17) |
+| **Windows Desktop (WDDM VidPn / DWM)** | WDDM 2.4 display DDIs, DCB connector enumeration, EDID, multi-monitor modesetting, HDR, VRR/G-Sync | *WDDM 2.4 display DDIs live started `[H]`; offline 4K VRR/MPO3 `[V]`; live monitor scanout is Wave 17* |
+| **3D Graphics & Gaming (Vulkan / D3D12)** | `vulkan-1.dll` -> `nv-vk64.json` -> `nvoglv64.dll` ICD init + `nvgpucomp64.dll` load; WDDM `VidMm`/`VidSch` | **ICD Init Live Verified `[H]`** (`vkEnumeratePhysicalDevices=0` + D3D12/Vulkan submission are Wave 17) |
 
 ---
 

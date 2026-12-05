@@ -26,6 +26,12 @@ pub mod cmd {
     pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO: u32 = 0x0000_0202;
     pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
     pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
+    pub const NV0000_CTRL_CMD_GPU_ATTACH_IDS: u32 = 0x0000_0215;
+    pub const NV0000_CTRL_CMD_GPU_DETACH_IDS: u32 = 0x0000_0216;
+    pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_021b;
+    pub const NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET: u32 = 0x0000_0279;
+    pub const NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID: u32 = 0x0000_0289;
+    pub const NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID: u32 = 0x0000_0290;
 
     // NV0080_CTRL_*
     pub const NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES: u32 = 0x0080_0280;
@@ -45,8 +51,9 @@ pub mod cmd {
     pub const NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0175;
     pub const NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS: u32 = 0x2080_0197;
 
-    // NV2080_CTRL_EVENT_*
+    // NV2080_CTRL_EVENT_* / TIMER_*
     pub const NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
+    pub const NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO: u32 = 0x2080_0406;
 
     // NV2080_CTRL_THERMAL_*
     pub const NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE: u32 = 0x2080_0504;
@@ -294,12 +301,21 @@ fn handle_sys_build_version(params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    params.fill(0);
-    // sizeOfStrings = 32, version written inline if buffer >= 48
-    wr32(params, 0, 32);
+    // `NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS` (40 B):
+    // +0x00 sizeOfStrings, +0x08 pDriverVersionBuffer, +0x10 pVersionBuffer,
+    // +0x18 pTitleBuffer, +0x20 changelistNumber, +0x24 officialChangelistNumber.
+    // Preserve caller user-mode pointers at +0x08..+0x20!
     if params.len() >= 48 {
+        params.fill(0);
+        wr32(params, 0, 32);
         let n = DRIVER_VERSION.len().min(31);
         params[16..16 + n].copy_from_slice(&DRIVER_VERSION[..n]);
+    } else {
+        wr32(params, 0, 64);
+        if params.len() >= 0x28 {
+            wr32(params, 0x20, 62101);
+            wr32(params, 0x24, 62101);
+        }
     }
     NvStatus::OK
 }
@@ -325,7 +341,7 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_attached_ids(params: &mut [u8]) -> NvStatus {
+fn handle_gpu_attached_ids(gpu_id: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -333,7 +349,7 @@ fn handle_gpu_attached_ids(params: &mut [u8]) -> NvStatus {
     // - GPU_GET_ATTACHED_IDS (128B = 32 dwords): gpuIds[0] = gpu_id, [1..32] = 0xFFFFFFFF
     // - GPU_GET_PROBED_IDS (384B = 96 dwords): gpuIds[0] = gpu_id, [1..32] & excludedGpuIds[32..64] = 0xFFFFFFFF
     let slots = (params.len() / 4).min(64);
-    wr32(params, 0, 0x0100); // GPU 0 ID
+    wr32(params, 0, gpu_id); // GPU 0 ID
     for i in 1..slots {
         wr32(params, i * 4, u32::MAX);
     }
@@ -341,23 +357,35 @@ fn handle_gpu_attached_ids(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_id_info(params: &mut [u8], v2: bool) -> NvStatus {
+fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvStatus {
     if params.len() < 32 {
         return NvStatus::INVALID_ARGUMENT;
     }
     let gpu_id = rd32(params, 0);
-    let eff_id = if gpu_id == 0 { 0x0100 } else { gpu_id };
-    params.fill(0);
-    wr32(params, 0x00, eff_id);
+    let eff_id = if gpu_id == 0 { default_gpu_id } else { gpu_id };
     if v2 {
         // Live-verified [O] 32-byte NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS (621.01):
         // +0x00 gpuId, +0x04 gpuFlags=1, +0x08 devInst=0, +0x0c subDevInst=0,
         // +0x10 sliStatus=1, +0x14 boardId, +0x18 gpuInst=0, +0x1c numaId=-1
+        params.fill(0);
+        wr32(params, 0x00, eff_id);
         wr32(params, 0x04, 1);
         wr32(params, 0x10, 1);
         wr32(params, 0x14, eff_id);
         wr32(params, 0x1c, u32::MAX);
+    } else if params.len() >= 40 {
+        // 40-byte NV0000_CTRL_GPU_GET_ID_INFO_PARAMS: preserve caller's `szName` pointer at +0x10..+0x18.
+        wr32(params, 0x00, eff_id);
+        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
+        wr32(params, 0x08, 0); // deviceInstance
+        wr32(params, 0x0c, 0); // subDeviceInstance
+        wr32(params, 0x18, 1); // sliStatus
+        wr32(params, 0x1c, eff_id); // boardId
+        wr32(params, 0x20, 0); // gpuInstance
+        wr32(params, 0x24, u32::MAX); // numaId = -1
     } else {
+        params.fill(0);
+        wr32(params, 0x00, eff_id);
         wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
         wr32(params, 0x08, 0); // deviceInstance
         wr32(params, 0x0c, 0); // subDeviceInstance
@@ -371,15 +399,18 @@ fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    const CLASSES: [u32; 8] = [
+    const CLASSES: [u32; 11] = [
         0x0080, // NV01_DEVICE_0
         0x2080, // NV20_SUBDEVICE_0
         0x90f1, // FERMI_VASPACE_A
         0x503b, // NV50_P2P (unlocked)
         0xa0bc, // NVENC_SW_SESSION (unlocked)
         0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
-        0xcba0, // BLACKWELL_COMPUTE_A
-        0xcbb5, // BLACKWELL_DMA_COPY_A
+        0xc96f, // HOPPER_CHANNEL_GPFIFO_A
+        0xce97, // BLACKWELL_B (3D)
+        0xceb5, // BLACKWELL_DMA_COPY_B
+        0xcec0, // BLACKWELL_COMPUTE_B (GB202)
+        0xcdc0, // BLACKWELL_COMPUTE_A
     ];
     let cap = ((params.len() - 4) / 4).min(CLASSES.len());
     wr32(params, 0, cap as u32);
@@ -728,6 +759,16 @@ pub fn dispatch_rm_control(
     control_cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    dispatch_rm_control_with_gpu_id(identity, 0x0100, control_cmd, params)
+}
+
+#[inline(never)]
+pub fn dispatch_rm_control_with_gpu_id(
+    identity: Option<ProbedIdentity>,
+    gpu_id: u32,
+    control_cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
     let specs = chip_specs(identity);
     match control_cmd {
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
@@ -736,10 +777,26 @@ pub fn dispatch_rm_control(
         }
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES => handle_sys_features(params),
         cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
-            handle_gpu_attached_ids(params)
+            handle_gpu_attached_ids(gpu_id, params)
         }
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(params, false),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(params, true),
+        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(gpu_id, params, false),
+        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(gpu_id, params, true),
+        cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS => {
+            if params.len() >= 0x84 {
+                wr32(params, 0x80, u32::MAX); // failedId = NV0000_CTRL_GPU_INVALID_ID
+            }
+            NvStatus::OK
+        }
+        cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS
+        | cmd::NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID
+        | cmd::NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => NvStatus::OK,
+        cmd::NV0000_CTRL_CMD_GPU_GET_INIT_STATUS | cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
+            if params.len() >= 12 {
+                wr32(params, 0x04, 0); // status = NV_OK / not draining
+                wr32(params, 0x08, 0);
+            }
+            NvStatus::OK
+        }
         cmd::NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -784,7 +841,24 @@ pub fn dispatch_rm_control(
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            wr32(params, 0, 0x0100);
+            wr32(params, 0, gpu_id);
+            NvStatus::OK
+        }
+        cmd::NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
+            // `0x108` B: +0x00 source (u8), +0x01 sampleCount (u8), +0x08 + i*16 = (cpuTime, gpuTime).
+            if params.len() < 0x18 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let count = (params[1] as usize).clamp(1, 16);
+            for i in 0..count {
+                let off = 8 + i * 16;
+                if off + 16 > params.len() {
+                    break;
+                }
+                let t = 1_000_000_000u64.wrapping_add((i as u64) * 1_000);
+                params[off..off + 8].copy_from_slice(&t.to_le_bytes());
+                params[off + 8..off + 16].copy_from_slice(&t.to_le_bytes());
+            }
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => handle_gpu_engines(params),
