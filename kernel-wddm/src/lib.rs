@@ -9,6 +9,7 @@ pub mod dxgk;
 pub mod firmware;
 pub mod gsp_session;
 mod intrinsics;
+pub mod klog;
 pub mod nt;
 pub mod pci;
 pub mod sync;

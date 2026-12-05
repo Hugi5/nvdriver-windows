@@ -9,6 +9,7 @@
 //!   - All other devices -> chains directly to `dxgkrnl`'s saved `MajorFunction[mj]`.
 
 use crate::dxgk::WddmAdapterContext;
+use crate::klog::{self, IOCTL_NV_ADMIN_READ_KLOG};
 use crate::nt::{
     DeviceObject, DriverDispatchFn, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest,
@@ -28,6 +29,9 @@ pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
 
 static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
+static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::null_mut());
+static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
@@ -104,6 +108,70 @@ const LINK_NAME_UTF16: [u16; 26] = [
     0,
 ];
 
+// Fallback UTF-16LE "\Device\NvAdminDeviceDiag" when another loaded driver holds "\Device\NvAdminDevice"
+const FALLBACK_DEV_NAME_UTF16: [u16; 26] = [
+    b'\\' as u16,
+    b'D' as u16,
+    b'e' as u16,
+    b'v' as u16,
+    b'i' as u16,
+    b'c' as u16,
+    b'e' as u16,
+    b'\\' as u16,
+    b'N' as u16,
+    b'v' as u16,
+    b'A' as u16,
+    b'd' as u16,
+    b'm' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'D' as u16,
+    b'e' as u16,
+    b'v' as u16,
+    b'i' as u16,
+    b'c' as u16,
+    b'e' as u16,
+    b'D' as u16,
+    b'i' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    0,
+];
+
+// Fallback UTF-16LE "\DosDevices\NvAdminDeviceDiag"
+const FALLBACK_LINK_NAME_UTF16: [u16; 30] = [
+    b'\\' as u16,
+    b'D' as u16,
+    b'o' as u16,
+    b's' as u16,
+    b'D' as u16,
+    b'e' as u16,
+    b'v' as u16,
+    b'i' as u16,
+    b'c' as u16,
+    b'e' as u16,
+    b's' as u16,
+    b'\\' as u16,
+    b'N' as u16,
+    b'v' as u16,
+    b'A' as u16,
+    b'd' as u16,
+    b'm' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'D' as u16,
+    b'e' as u16,
+    b'v' as u16,
+    b'i' as u16,
+    b'c' as u16,
+    b'e' as u16,
+    b'D' as u16,
+    b'i' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    0,
+];
+
 unsafe fn complete_irp(irp: *mut Irp, status: NtStatus, info: usize) -> NtStatusRaw {
     unsafe {
         (*irp).io_status.status = status.raw();
@@ -120,15 +188,25 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
     let ioctl = unsafe { (*stack).io_control_code };
     // Enforce METHOD_BUFFERED (low 2 bits == 0) matching nvlddmkm.sys 0x141997f28.
-    let supported_ioctl = ioctl == IOCTL_NV_ADMIN_ESCAPE || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS;
+    let supported_ioctl = ioctl == IOCTL_NV_ADMIN_ESCAPE
+        || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS
+        || ioctl == IOCTL_NV_ADMIN_READ_KLOG;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
     }
 
     let in_len = unsafe { (*stack).input_buffer_length } as usize;
     let out_len = unsafe { (*stack).output_buffer_length } as usize;
-    let buf_len = in_len.min(out_len);
     let sys_buf = unsafe { (*irp).system_buffer };
+    if ioctl == IOCTL_NV_ADMIN_READ_KLOG {
+        if sys_buf.is_null() || out_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        let written = klog::read_into(out);
+        return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
+    }
+    let buf_len = in_len.min(out_len);
     if sys_buf.is_null() || buf_len == 0 {
         return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
     }
@@ -196,9 +274,33 @@ unsafe extern "system" fn nvwin_major_dispatch(
     unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) }
 }
 
-/// Creates `\Device\NvAdminDevice`, allocates its NonPagedPool `RmServer`, and hooks
-/// `DriverObject->MajorFunction` after `DxgkInitialize` (matching `0x1461f05bd..0x1461f0a15`).
-pub unsafe fn create_admin_device_and_hook(driver_object: *mut DriverObject) -> NtStatus {
+/// Hooks `DriverObject->MajorFunction` after `DxgkInitialize` (matching `0x1461f05bd..0x1461f0a15`)
+/// and saves `driver_object` so `\Device\NvAdminDevice` can be created in `DxgkDdiAddDevice` and
+/// deleted in `DxgkDdiRemoveDevice` for clean zero-reboot driver unloads.
+pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus {
+    if driver_object.is_null() {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    unsafe { ADMIN_LOCK.init() };
+    ADMIN_DRIVER_OBJ.store(driver_object, Ordering::Release);
+
+    // Save dxgkrnl's MajorFunction pointers and install our DeviceType multiplexer.
+    let major_table = unsafe { &mut (*driver_object).major_function };
+    for (i, slot) in major_table.iter_mut().enumerate() {
+        let orig = slot.map_or(0usize, |f| f as usize);
+        SAVED_DXGK_MAJOR[i].store(orig, Ordering::Release);
+        *slot = Some(nvwin_major_dispatch);
+    }
+    NtStatus::SUCCESS
+}
+
+/// Ensures `\Device\NvAdminDevice` (or fallback `\Device\NvAdminDeviceDiag` on name collision)
+/// and its NonPagedPool `RmServer` exist for active adapters.
+pub unsafe fn ensure_admin_device_created() -> NtStatus {
+    if !ADMIN_DEVICE_OBJ.load(Ordering::Acquire).is_null() {
+        return NtStatus::SUCCESS;
+    }
+    let driver_object = ADMIN_DRIVER_OBJ.load(Ordering::Acquire);
     if driver_object.is_null() {
         return NtStatus::INVALID_PARAMETER;
     }
@@ -222,7 +324,8 @@ pub unsafe fn create_admin_device_and_hook(driver_object: *mut DriverObject) -> 
     }
 
     let mut dev_obj: *mut DeviceObject = core::ptr::null_mut();
-    let st = unsafe {
+    let mut use_fallback = false;
+    let mut st = unsafe {
         IoCreateDevice(
             driver_object,
             0,
@@ -234,8 +337,28 @@ pub unsafe fn create_admin_device_and_hook(driver_object: *mut DriverObject) -> 
         )
     };
     if st < 0 || dev_obj.is_null() {
-        unsafe { ExFreePoolWithTag(srv_raw, NVWIN_POOL_TAG) };
-        return NtStatus(st);
+        // Retry with diagnostic fallback name if another driver still holds \Device\NvAdminDevice.
+        unsafe {
+            RtlInitUnicodeString(&mut dev_name, FALLBACK_DEV_NAME_UTF16.as_ptr());
+            RtlInitUnicodeString(&mut link_name, FALLBACK_LINK_NAME_UTF16.as_ptr());
+        }
+        dev_obj = core::ptr::null_mut();
+        st = unsafe {
+            IoCreateDevice(
+                driver_object,
+                0,
+                &dev_name,
+                NV_ADMIN_DEVICE_TYPE,
+                FILE_DEVICE_SECURE_OPEN,
+                0,
+                &mut dev_obj,
+            )
+        };
+        if st < 0 || dev_obj.is_null() {
+            unsafe { ExFreePoolWithTag(srv_raw, NVWIN_POOL_TAG) };
+            return NtStatus(st);
+        }
+        use_fallback = true;
     }
 
     let link_st = unsafe { IoCreateSymbolicLink(&link_name, &dev_name) };
@@ -247,28 +370,25 @@ pub unsafe fn create_admin_device_and_hook(driver_object: *mut DriverObject) -> 
         return NtStatus(link_st);
     }
 
-    unsafe { ADMIN_LOCK.init() };
+    ADMIN_USE_FALLBACK_NAME.store(use_fallback, Ordering::Release);
     ADMIN_RM_SERVER.store(srv_ptr, Ordering::Release);
     ADMIN_DEVICE_OBJ.store(dev_obj, Ordering::Release);
-
-    // Save dxgkrnl's MajorFunction pointers and install our DeviceType multiplexer.
-    let major_table = unsafe { &mut (*driver_object).major_function };
-    for (i, slot) in major_table.iter_mut().enumerate() {
-        let orig = slot.map_or(0usize, |f| f as usize);
-        SAVED_DXGK_MAJOR[i].store(orig, Ordering::Release);
-        *slot = Some(nvwin_major_dispatch);
-    }
-
     NtStatus::SUCCESS
 }
 
 /// Tears down `\DosDevices\NvAdminDevice`, `\Device\NvAdminDevice`, and the global `RmServer`.
+/// Calling this when the last adapter is removed allows Windows to unload the `.sys` cleanly without reboot.
 pub unsafe fn destroy_admin_device() {
     let dev_obj = ADMIN_DEVICE_OBJ.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !dev_obj.is_null() {
         let mut link_name = UnicodeString::empty();
+        let ptr = if ADMIN_USE_FALLBACK_NAME.load(Ordering::Acquire) {
+            FALLBACK_LINK_NAME_UTF16.as_ptr()
+        } else {
+            LINK_NAME_UTF16.as_ptr()
+        };
         unsafe {
-            RtlInitUnicodeString(&mut link_name, LINK_NAME_UTF16.as_ptr());
+            RtlInitUnicodeString(&mut link_name, ptr);
             IoDeleteSymbolicLink(&link_name);
             IoDeleteDevice(dev_obj);
         }

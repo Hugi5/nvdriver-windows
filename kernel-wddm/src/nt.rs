@@ -28,8 +28,10 @@ pub const MM_WRITE_COMBINED: u32 = 2;
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub const FILE_OPEN: u32 = 0x0000_0001;
+pub const FILE_OVERWRITE_IF: u32 = 0x0000_0005;
 pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
@@ -338,6 +340,18 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 
     pub fn ZwReadFile(
+        file_handle: Handle,
+        event: Handle,
+        apc_routine: Pvoid,
+        apc_context: Pvoid,
+        io_status_block: *mut IoStatusBlock,
+        buffer: Pvoid,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> NtStatusRaw;
+
+    pub fn ZwWriteFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: Pvoid,

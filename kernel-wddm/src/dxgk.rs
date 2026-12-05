@@ -5,10 +5,14 @@
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
 use crate::admin::{
-    clear_active_adapter_ctx, create_admin_device_and_hook, destroy_admin_device,
-    set_active_adapter_ctx,
+    clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
+    hook_major_functions, set_active_adapter_ctx,
 };
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 use crate::gsp_session::GspRuntimeSession;
+use crate::klog;
 use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
@@ -660,8 +664,13 @@ pub struct DriverInitializationData {
     /// `+0x2a8` (slot 85): `DxgkDdiControlInterrupt2`
     pub dxgk_ddi_control_interrupt2:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgControlInterrupt2) -> NtStatusRaw>,
-    /// `+0x2b0..+0x2c8`: WDDM 1.3–2.0 slots (4 slots)
-    pub _reserved_2b0_2d0: [Pvoid; 4],
+    /// `+0x2b0` (slot 86): `DxgkDdiCheckMultiPlaneOverlaySupport`
+    pub _reserved_2b0: Pvoid,
+    /// `+0x2b8` (slot 87): `DxgkDdiCalibrateGpuClock` (mandatory in WDDM 2.0+)
+    pub dxgk_ddi_calibrate_gpu_clock:
+        Option<unsafe extern "system" fn(Pvoid, u32, u32, Pvoid) -> NtStatusRaw>,
+    /// `+0x2c0..+0x2c8`: `FormatHistoryBuffer`, `RenderGdi` (2 slots)
+    pub _reserved_2c0_2d0: [Pvoid; 2],
     /// `+0x2d0` (slot 90): `DxgkDdiSubmitCommandVirtual` (non-paged)
     pub dxgk_ddi_submit_command_virtual:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgSubmitCommandVirtual) -> NtStatusRaw>,
@@ -684,8 +693,12 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateProcess) -> NtStatusRaw>,
     /// `+0x308` (slot 97): `DxgkDdiDestroyProcess`
     pub dxgk_ddi_destroy_process: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x310..+0x340`: WDDM 2.0–2.1 slots (7 slots)
-    pub _reserved_310_348: [Pvoid; 7],
+    /// `+0x310..+0x328`: `SetVidPnMpo2`, `Reserved1`, `Reserved2`, `PowerRuntimeSetDeviceHandle` (4 slots)
+    pub _reserved_310_330: [Pvoid; 4],
+    /// `+0x330` (slot 102): `DxgkDdiSetStablePowerState` (mandatory in WDDM 2.0+)
+    pub dxgk_ddi_set_stable_power_state: Option<unsafe extern "system" fn(Pvoid, Pvoid)>,
+    /// `+0x338..+0x340`: `SetVideoProtectedRegion`, `CheckMultiPlaneOverlaySupport3` (2 slots)
+    pub _reserved_338_348: [Pvoid; 2],
     /// `+0x348` (slot 105): `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3` (non-paged)
     pub dxgk_ddi_set_vid_pn_source_address_mpo3: Option<
         unsafe extern "system" fn(Pvoid, *mut DxgkArgSetVidPnSourceAddressMpo3) -> NtStatusRaw,
@@ -824,6 +837,7 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_notify_surprise_removal) == 0x290);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_get_node_metadata) == 0x298);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt2) == 0x2a8);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_calibrate_gpu_clock) == 0x2b8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_submit_command_virtual) == 0x2d0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_root_page_table) == 0x2d8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_get_root_page_table_size) == 0x2e0);
@@ -831,6 +845,7 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_unmap_cpu_host_aperture) == 0x2f0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_create_process) == 0x300);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_destroy_process) == 0x308);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_stable_power_state) == 0x330);
     assert!(
         offset_of!(
             DriverInitializationData,
@@ -950,6 +965,7 @@ impl DriverInitializationData {
             table.dxgk_ddi_notify_surprise_removal = Some(dxgk_ddi_notify_surprise_removal);
             table.dxgk_ddi_get_node_metadata = Some(dxgk_ddi_get_node_metadata);
             table.dxgk_ddi_control_interrupt2 = Some(dxgk_ddi_control_interrupt2);
+            table.dxgk_ddi_calibrate_gpu_clock = Some(dxgk_ddi_calibrate_gpu_clock);
             table.dxgk_ddi_submit_command_virtual = Some(dxgk_ddi_submit_command_virtual);
             table.dxgk_ddi_set_root_page_table = Some(dxgk_ddi_set_root_page_table);
             table.dxgk_ddi_get_root_page_table_size = Some(dxgk_ddi_get_root_page_table_size);
@@ -957,6 +973,7 @@ impl DriverInitializationData {
             table.dxgk_ddi_unmap_cpu_host_aperture = Some(dxgk_ddi_unmap_cpu_host_aperture);
             table.dxgk_ddi_create_process = Some(dxgk_ddi_create_process);
             table.dxgk_ddi_destroy_process = Some(dxgk_ddi_destroy_process);
+            table.dxgk_ddi_set_stable_power_state = Some(dxgk_ddi_set_stable_power_state);
             table.dxgk_ddi_set_vid_pn_source_address_mpo3 =
                 Some(dxgk_ddi_set_vid_pn_source_address_mpo3);
             table.dxgk_ddi_create_hw_context = Some(dxgk_ddi_create_hw_context);
@@ -1095,6 +1112,7 @@ pub unsafe fn initialize_miniport_driver(
     driver_object: *mut DriverObject,
     registry_path: *const UnicodeString,
 ) -> NtStatus {
+    unsafe { klog::init() };
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -1109,6 +1127,13 @@ pub unsafe fn initialize_miniport_driver(
     let init_data = raw.cast::<DriverInitializationData>();
     unsafe { DriverInitializationData::init_in_place(init_data) };
     let status = unsafe { dxgk_initialize(driver_object, registry_path, init_data) };
+    klog::record(
+        b"DxgkInit",
+        u64::from(DXGKDDI_INTERFACE_VERSION_WDDM2_0),
+        u64::from(status.raw() as u32),
+        0,
+        0,
+    );
     unsafe {
         DbgPrintEx(
             DPFLTR_IHVVIDEO_ID,
@@ -1122,19 +1147,8 @@ pub unsafe fn initialize_miniport_driver(
     }
     unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
     if status.is_success() {
-        let admin_st = unsafe { create_admin_device_and_hook(driver_object) };
-        unsafe {
-            DbgPrintEx(
-                DPFLTR_IHVVIDEO_ID,
-                DPFLTR_ERROR_LEVEL,
-                c"[nvdriver_wddm] NvAdminDevice init -> 0x%08x\n"
-                    .as_ptr()
-                    .cast(),
-                admin_st.raw() as u32,
-            );
-        }
-        // Do not fail DriverEntry after DxgkInitialize succeeded (e.g. if a lingering user handle
-        // keeps stock \\.\NvAdminDevice alive momentarily during a hot driver swap).
+        let hook_st = unsafe { hook_major_functions(driver_object) };
+        klog::record(b"HookMJ", u64::from(hook_st.raw() as u32), 0, 0, 0);
     }
     status
 }
@@ -1174,6 +1188,9 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.display.init_zeroed();
         *miniport_device_context = raw;
     }
+    LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
+    let admin_st = unsafe { ensure_admin_device_created() };
+    klog::record(b"AddDevice", u64::from(admin_st.raw() as u32), 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -1206,6 +1223,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     };
     if let Some(get_info) = ctx.dxgk_interface.dxgk_cb_get_device_information {
         let st = unsafe { get_info(ctx.dxgk_interface.device_handle, &mut dev_info) };
+        klog::record(
+            b"GetDevInf",
+            u64::from(st as u32),
+            dev_info.translated_resource_list as u64,
+            0,
+            0,
+        );
         if st < 0 {
             return st;
         }
@@ -1213,6 +1237,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let (bar0, bar1, bar2) =
         unsafe { extract_all_bars_from_cm_resource_list(dev_info.translated_resource_list) };
+    klog::record_u64x2(b"StartBAR0", bar0.physical_address, bar0.size);
+    klog::record_u64x2(b"StartBAR1", bar1.physical_address, bar1.size);
+    klog::record_u64x2(b"StartBAR2", bar2.physical_address, bar2.size);
     unsafe {
         DbgPrintEx(
             DPFLTR_IHVVIDEO_ID,
@@ -1239,6 +1266,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     {
         Ok(id) => id,
         Err(nv_err) => {
+            klog::record(b"ProbeErr", u64::from(nv_err.0), 0, 0, 0);
             unsafe {
                 DbgPrintEx(
                     DPFLTR_IHVVIDEO_ID,
@@ -1253,6 +1281,14 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             return NtStatus::from_nv_status(nv_err).raw();
         }
     };
+
+    klog::record(
+        b"ProbeOK",
+        u64::from(identity.boot0),
+        u64::from(identity.boot42),
+        u64::from(identity.boot_id.chip_id),
+        u64::from(identity.arch_family as u32),
+    );
 
     unsafe {
         DbgPrintEx(
@@ -1294,10 +1330,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     if !number_of_children.is_null() {
         unsafe { *number_of_children = 1 };
     }
+    unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -> NtStatusRaw {
+    klog::record(b"StopDevice", 0, 0, 0, 0);
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1309,10 +1347,13 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
+    unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid) -> NtStatusRaw {
+    klog::record(b"RemoveDevice", 0, 0, 0, 0);
+    unsafe { klog::flush_to_file() };
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1326,6 +1367,9 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     ctx.adapter.remove();
     unsafe { ctx.bar0_map.unmap() };
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
+    if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
+        unsafe { destroy_admin_device() };
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -1367,6 +1411,7 @@ unsafe extern "system" fn dxgk_ddi_query_child_relations(
     buf[0x10..0x14].copy_from_slice(&3u32.to_le_bytes()); // HpdAwareness = HpdAwarenessPolled
     buf[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // AcpiUid = 0
     buf[0x18..0x1c].copy_from_slice(&0x100u32.to_le_bytes()); // ChildUid = 0x100
+    klog::record(b"ChildRel", u64::from(child_relations_size), 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -1386,6 +1431,7 @@ unsafe extern "system" fn dxgk_ddi_query_child_status(
         .iter()
         .any(|h| h.target_uid == uid && h.connected);
     unsafe { (*child_status).value = u8::from(connected) };
+    klog::record(b"ChildStat", u64::from(uid), u64::from(connected), 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -1394,6 +1440,7 @@ unsafe extern "system" fn dxgk_ddi_query_device_descriptor(
     _child_uid: u32,
     descriptor: *mut DxgkDeviceDescriptor,
 ) -> NtStatusRaw {
+    klog::record(b"QDevDesc", u64::from(_child_uid), 0, 0, 0);
     if miniport_device_context.is_null() || descriptor.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1418,6 +1465,7 @@ unsafe extern "system" fn dxgk_ddi_recommend_functional_vid_pn(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
+    klog::record(b"RecVidPn", 0, 0, 0, 0);
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1428,6 +1476,7 @@ unsafe extern "system" fn dxgk_ddi_is_supported_vid_pn(
     miniport_device_context: Pvoid,
     args: *mut DxgkArgIsSupportedVidPn,
 ) -> NtStatusRaw {
+    klog::record(b"IsSupVPn", 0, 0, 0, 0);
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1556,6 +1605,7 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt2(
     miniport_device_context: Pvoid,
     args: *const DxgkArgControlInterrupt2,
 ) -> NtStatusRaw {
+    klog::record(b"CtrlInt2", 0, 0, 0, 0);
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1588,6 +1638,13 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
     device_power_state: u32,
     _action_type: u32,
 ) -> NtStatusRaw {
+    klog::record(
+        b"SetPwr",
+        u64::from(_hardware_uid),
+        u64::from(device_power_state),
+        u64::from(_action_type),
+        0,
+    );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -1598,6 +1655,8 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
 
 unsafe extern "system" fn dxgk_ddi_unload() {
+    klog::record(b"Unload", 0, 0, 0, 0);
+    unsafe { klog::flush_to_file() };
     unsafe { destroy_admin_device() };
 }
 
@@ -1625,6 +1684,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
+                // On live Windows dxgkrnl, D3DKMTQueryAdapterInfo(UMDRIVERPRIVATE) passes the
+                // caller's NVDA/NV** header in pInputData while pOutputData starts zeroed.
+                if !q.input_data.is_null() && q.input_data_size >= 0x10 && out.len() >= 0x10 {
+                    let inp =
+                        unsafe { core::slice::from_raw_parts(q.input_data.cast::<u8>(), 0x10) };
+                    out[..0x10].copy_from_slice(inp);
+                }
                 match fill_umdriver_private(ctx.adapter.identity, 1, 0x0600, out) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
@@ -1672,26 +1738,19 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 // Save caller-provided pSegmentDescriptor (+0x08) and stride (+0x20) before writing header.
                 let desc_ptr = u64::from_le_bytes(out[0x08..0x10].try_into().unwrap()) as *mut u8;
+                let in_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
+                klog::record_u64x2(b"Seg4Arg", desc_ptr as u64, in_stride);
                 match fill_query_segment4_header(out) {
                     Ok(()) => {
                         let stride =
                             u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
-                        if !desc_ptr.is_null() && stride >= 0x60 {
+                        if !desc_ptr.is_null() && stride >= 0x58 {
                             let s0 = unsafe { core::slice::from_raw_parts_mut(desc_ptr, stride) };
                             let _ = fill_segment_descriptor4(
                                 0,
                                 ctx.adapter.bar1.physical_address,
                                 ctx.adapter.bar1.size,
                                 s0,
-                            );
-                            let s1 = unsafe {
-                                core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
-                            };
-                            let _ = fill_segment_descriptor4(
-                                1,
-                                ctx.adapter.bar1.physical_address,
-                                ctx.adapter.bar1.size,
-                                s1,
                             );
                         }
                         NtStatus::SUCCESS.raw()
@@ -1747,10 +1806,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
+                let in_handle = u64::from_le_bytes(out[0x08..0x10].try_into().unwrap());
+                let dev_handle = ctx.dxgk_interface.device_handle as u64;
+                klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
                 out.fill(0);
-                // +0x00: NumExecutionNodes = 1, +0x02: PagingNodeIndex = 0
-                out[0x00..0x02].copy_from_slice(&1u16.to_le_bytes());
-                out[0x02..0x04].copy_from_slice(&0u16.to_le_bytes());
+                // +0x00: NumExecutionNodes = 2, +0x02: PagingNodeIndex = 1
+                out[0x00..0x02].copy_from_slice(&2u16.to_le_bytes());
+                out[0x02..0x04].copy_from_slice(&1u16.to_le_bytes());
+                // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
+                out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
                 // +0x10: Flags = GpuMmuSupported (bit 1 = 0x2)
                 out[0x10..0x14].copy_from_slice(&0x2u32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
@@ -1775,6 +1839,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
         }
         _ => NtStatus::NOT_SUPPORTED.raw(),
     };
+    klog::record(
+        b"QAI",
+        u64::from(q.r#type),
+        u64::from(q.input_data_size),
+        u64::from(q.output_data_size),
+        u64::from(status as u32),
+    );
+    unsafe { klog::flush_to_file() };
     unsafe {
         DbgPrintEx(
             DPFLTR_IHVVIDEO_ID,
@@ -1821,6 +1893,7 @@ unsafe extern "system" fn dxgk_ddi_create_device(
         (*w).handle = handle;
         arg.h_device = raw;
     }
+    klog::record(b"CreateDev", u64::from(handle), u64::from(arg.flags), 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -1957,6 +2030,7 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         (*w).handle = handle;
         (*args).h_kmd_process = raw;
     }
+    klog::record(b"CreateProc", u64::from(handle), 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -1989,7 +2063,9 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
         .adapter
         .identity
         .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    WddmState::get_root_page_table_size(family) as usize
+    let sz = WddmState::get_root_page_table_size(family) as usize;
+    klog::record(b"RootPtSz", sz as u64, 0, 0, 0);
+    sz
 }
 
 unsafe extern "system" fn dxgk_ddi_set_root_page_table(
@@ -2221,6 +2297,13 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).handle = handle;
         arg.h_context = raw;
     }
+    klog::record(
+        b"CreateCtx",
+        u64::from(handle),
+        u64::from(arg.node_ordinal),
+        0,
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -2337,6 +2420,13 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     interrupt_type: u32,
     enable: u8,
 ) -> NtStatusRaw {
+    klog::record(
+        b"CtrlInt",
+        u64::from(interrupt_type),
+        u64::from(enable),
+        0,
+        0,
+    );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -2520,6 +2610,7 @@ unsafe extern "system" fn dxgk_ddi_query_vid_pn_hw_capability(
     _adapter: Pvoid,
     _args: Pvoid,
 ) -> NtStatusRaw {
+    klog::record(b"VidPnHW", 0, 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -2584,10 +2675,18 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    match fill_node_metadata(node_ordinal, out) {
+    let st = match fill_node_metadata(node_ordinal, out) {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
-    }
+    };
+    klog::record(
+        b"NodeMeta",
+        u64::from(node_ordinal_and_adapter_index),
+        u64::from(st as u32),
+        0,
+        0,
+    );
+    st
 }
 
 unsafe extern "system" fn dxgk_ddi_create_hw_context(_device: Pvoid, _args: Pvoid) -> NtStatusRaw {
@@ -2601,3 +2700,28 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_context(_h_hw_context: Pvoid) -> N
 unsafe extern "system" fn dxgk_ddi_reset_hw_engine(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
     NtStatus::SUCCESS.raw()
 }
+
+unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
+    adapter: Pvoid,
+    _node_ordinal: u32,
+    _engine_ordinal: u32,
+    clock_calibration: Pvoid,
+) -> NtStatusRaw {
+    if adapter.is_null() || clock_calibration.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    use nv_win_core::gpu::MmioAccess;
+    let ctx = unsafe { &*adapter.cast::<WddmAdapterContext>() };
+    // Read real 64-bit GPU PTIMER nanosecond counter (NV_PTIMER_TIME_1 0x9410 / TIME_0 0x9400).
+    let hi = u64::from(ctx.bar0_map.read32(0x9410));
+    let lo = u64::from(ctx.bar0_map.read32(0x9400));
+    let gpu_ns = (hi << 32) | lo;
+    let out = unsafe { core::slice::from_raw_parts_mut(clock_calibration.cast::<u8>(), 24) };
+    // DXGKARG_CALIBRATEGPUCLOCK: +0x00 GpuClockCounter, +0x08 CpuClockCounter, +0x10 Flags
+    out[0..8].copy_from_slice(&gpu_ns.to_le_bytes());
+    out[8..16].copy_from_slice(&gpu_ns.to_le_bytes());
+    out[16..24].copy_from_slice(&0u64.to_le_bytes());
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}

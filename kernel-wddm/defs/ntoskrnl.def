@@ -32,3 +32,4 @@ EXPORTS
     ZwCreateFile
     ZwQueryInformationFile
     ZwReadFile
+    ZwWriteFile
