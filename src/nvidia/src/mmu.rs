@@ -320,7 +320,24 @@ pub fn decode_pte(arch: Architecture, bits: u64, page: u64) -> Result<Pte, Error
     Ok(p)
 }
 
-/// Encodes a GMMU V2/V3 Page Directory Entry (`PDE3`/`PDE2`/`PDE1`/`PDE0`) pointing to `child_pa`.
+/// Encodes a GMMU Ver3 (Hopper/Blackwell) 4 KiB leaf PTE with explicit 4-bit `kind`
+/// (`0x0 = NV_MMU_PTE_KIND_PITCH`, `0x6 = NV_MMU_PTE_KIND_GENERIC_MEMORY`).
+pub fn encode_pte_v3_with_kind(p: Pte, kind: u8) -> Result<u64, Error> {
+    let base = encode_pte(Architecture::Blackwell, p, K4)?;
+    Ok((base & !(0xfu64 << 8)) | ((u64::from(kind) & 0xf) << 8))
+}
+
+/// Invalid GMMU Ver3 PDE sentinel (`IS_PTE=0, APERTURE=0, PCF=2 INVALID_ATS_NOT_ALLOWED`).
+pub const V3_PDE_INVALID: u64 = 0x10;
+
+/// Encodes a GMMU Ver3 single Page Directory Entry (`PDE4`/`PDE3`/`PDE2`/`PDE1`, 8 B)
+/// pointing to 4 KiB-aligned `child_pa`.
+///
+/// Verified against `open-gpu-kernel-modules` `621.73.03` `gh100/dev_mmu.h`:
+/// - bit `0`: `IS_PTE = 0`
+/// - bits `2:1`: `APERTURE` (`1=VID, 2=SYS_COH, 3=SYS_NCOH`)
+/// - bits `5:3`: `PCF` (`2=CACHED_NO_ATS, 3=UNCACHED_NO_ATS`)
+/// - bits `51:12`: `ADDRESS` (4 KiB-aligned PA)
 pub fn encode_pde_v3(child_pa: u64, aperture: Aperture, volatile: bool) -> Result<u64, Error> {
     if child_pa & 0xfff != 0 {
         return Err(Error::Alignment);
@@ -331,8 +348,37 @@ pub fn encode_pde_v3(child_pa: u64, aperture: Aperture, volatile: bool) -> Resul
         Aperture::SystemNonCoherent => 3u64,
         Aperture::Peer(_) => return Err(Error::InvalidAperture),
     };
-    let pcf = if volatile { 1u64 } else { 0u64 };
-    Ok(ap | (pcf << 3) | (child_pa & 0x000f_ffff_ffff_f000))
+    let pcf = if volatile { 3u64 } else { 2u64 }; // ATS_NOT_ALLOWED
+    Ok((ap << 1) | (pcf << 3) | (child_pa & 0x000f_ffff_ffff_f000))
+}
+
+/// Encodes a GMMU Ver3 16-byte dual `PDE0` (`[lo = BIG 64K, hi = SMALL 4K]`).
+/// Passing `None` for either half emits `V3_PDE_INVALID` (`0x10`).
+pub fn encode_dual_pde0_v3(
+    big: Option<(u64, Aperture, bool)>,
+    small: Option<(u64, Aperture, bool)>,
+) -> Result<[u64; 2], Error> {
+    let lo = match big {
+        Some((pa, ap, vol)) => {
+            if pa & 0xff != 0 {
+                return Err(Error::Alignment);
+            }
+            let ap_bits = match ap {
+                Aperture::Video => 1u64,
+                Aperture::SystemCoherent => 2u64,
+                Aperture::SystemNonCoherent => 3u64,
+                Aperture::Peer(_) => return Err(Error::InvalidAperture),
+            };
+            let pcf = if vol { 3u64 } else { 2u64 };
+            (ap_bits << 1) | (pcf << 3) | (pa & 0x000f_ffff_ffff_ff00)
+        }
+        None => V3_PDE_INVALID,
+    };
+    let hi = match small {
+        Some((pa, ap, vol)) => encode_pde_v3(pa, ap, vol)?,
+        None => V3_PDE_INVALID,
+    };
+    Ok([lo, hi])
 }
 
 /// Computes the 5-level Blackwell/Hopper (`Ver3`, 57-bit VA) page-table indices

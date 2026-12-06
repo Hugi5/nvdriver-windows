@@ -483,6 +483,27 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+
+    pub fn PsCreateSystemThread(
+        thread_handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        process_handle: Handle,
+        client_id: Pvoid,
+        start_routine: unsafe extern "system" fn(Pvoid),
+        start_context: Pvoid,
+    ) -> NtStatusRaw;
+
+    pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
+
+    pub fn ObReferenceObjectByHandle(
+        handle: Handle,
+        desired_access: u32,
+        object_type: Pvoid,
+        access_mode: i8,
+        object: *mut Pvoid,
+        handle_information: Pvoid,
+    ) -> NtStatusRaw;
 }
 
 #[link(name = "ntoskrnl")]

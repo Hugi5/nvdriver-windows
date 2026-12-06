@@ -844,6 +844,16 @@ impl RmServer {
                 }
                 Ok(())
             }
+            esc_id::COMMON_QUERY_CONTEXT_CHANNEL => {
+                // `nvdxgdmal64.dll` (`0x7d` B, `0x18000acdf`): returns channel/context ID at `+0x34`
+                // (`payload[0x04..0x08]`) and 64-bit notifier/handle token at `+0x50` (`payload[0x20..0x28]`).
+                if payload.len() < 0x28 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+                payload[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+                Ok(())
+            }
             esc_id::COMMON_DRS_QUERY => {
                 // `nvoglv64.dll` (`0xac` B, `"NVDX"`): optional DRS/profile setting query.
                 if payload.len() < 0x7c {
@@ -926,6 +936,7 @@ impl RmServer {
             | esc_id::KMD_NVML_QUERY_POWER_STATE
             | esc_id::KMD_NVML_GET_TELEMETRY
             | esc_id::KMD_NVML_GET_UTILIZATION
+            | esc_id::COMMON_QUERY_CONTEXT_CHANNEL
             | esc_id::COMMON_DRS_QUERY
             | esc_id::COMMON_QUERY_EVENT_STATE
             | esc_id::COMMON_GET_PROCESS_ADAPTER_INFO => {
@@ -1194,6 +1205,21 @@ pub fn fill_umdriver_private(
             out[0x3e84..0x3e88].copy_from_slice(&pci_bus.to_le_bytes());
             out[0x3e88..0x3e8c].copy_from_slice(&0u32.to_le_bytes());
         }
+        // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and checked by
+        // `nvcuda64.dll` (`0x1804c0f00`) during `cuCtxCreate_v2`:
+        // `+0x77ff`: node_count (2: node 0 = 3D/Compute `1 -> 0x1000`, node 1 = Copy `0x0b -> 0x2000`)
+        // `+0x7327 + i * 0x28`: +0x00 engine_type, +0x08 hw_queue_supported (0 = WDDM 2.0 virtual context)
+        if out.len() >= 0x7803 {
+            out[0x77ff..0x7803].copy_from_slice(&2u32.to_le_bytes());
+            // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000)
+            out[0x7327..0x732b].copy_from_slice(&1u32.to_le_bytes());
+            out[0x732f..0x7333].copy_from_slice(&0u32.to_le_bytes());
+            out[0x7333..0x7337].copy_from_slice(&0u32.to_le_bytes());
+            // Node 1: Copy Engine CE0 (engine_type = 0x0b -> 0x2000)
+            out[0x734f..0x7353].copy_from_slice(&0x0bu32.to_le_bytes());
+            out[0x7357..0x735b].copy_from_slice(&0u32.to_le_bytes());
+            out[0x735b..0x735f].copy_from_slice(&0u32.to_le_bytes());
+        }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
@@ -1217,13 +1243,26 @@ pub fn fill_umdriver_private(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
-            _ => &[0xcec0, 0xce97, 0xceb5, 0xc96f, 0x90f1, 0x2080, 0x0080],
+            _ => &[
+                0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
+                0x0080,
+            ],
         };
         out[0xb998..0xb99c].copy_from_slice(&(classes.len() as u32).to_le_bytes());
         for (i, &cls) in classes.iter().enumerate() {
             let off = 0xb99c + i * 4;
             out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
         }
+        // D3D12 / WDDM 2.x enable flags checked by `nvwgf2umx!OpenAdapter12` and `GetCaps(D3D12_OPTIONS)`:
+        // - `+0x189f` bit 31: virtual addressing / tiled resources capability
+        // - `+0xcc9c != 0`: TiledResourcesTier 3/4 (required for FL 12_0 / 12_1 / 12_2)
+        // - `+0xcca4 != 0`, `+0xccb4 != 0`: D3D12 adapter enable
+        // - `+0xccf4 != 0`: ResourceHeapTier 2
+        out[0x189f..0x18a3].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        out[0xcc9c..0xcca0].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcca4..0xcca8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
         let name: &[u8] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
@@ -1248,7 +1287,9 @@ pub fn fill_umdriver_private(
 }
 
 /// Populates exact WDK `DXGK_GPUMMUCAPS` (`DXGKQAITYPE_GPUMMUCAPS = 13`, `0x18` B).
-/// Uses standard 4-level 48-bit (`9+9+9+9+12`) CPU-virtual page tables for clean WDDM 2.0+ bring-up.
+/// Uses 4-level 47-bit (`9+9+8+9+12`) CPU-virtual page tables matching native Blackwell (`GB202`)
+/// `GMMU_FMT_VERSION_3` (`PD2 -> PD1 -> dual PD0 (256x16B) -> PT_4K (512x8B)`), wrapped under
+/// static per-process `PD4[0] -> PD3[0] -> WDDM PD2`.
 pub fn fill_gpu_mmu_caps(
     _identity: Option<ProbedIdentity>,
     out: &mut [u8],
@@ -1259,7 +1300,7 @@ pub fn fill_gpu_mmu_caps(
     let mmu = QueryGpuMmuCaps {
         flags: 0x11, // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
-        va_bit_count: 48,
+        va_bit_count: 47,
         leaf_page_table_size_64k: 0,
         page_table_level_count: 4,
         legacy_behaviors: 0,
@@ -1269,20 +1310,24 @@ pub fn fill_gpu_mmu_caps(
 }
 
 /// Populates exact WDK `DXGK_PAGE_TABLE_LEVEL_DESC` (`DXGKQAITYPE_PAGETABLELEVELDESC = 14`, `0x14` B)
-/// matching our 4-level 48-bit (`9+9+9+9+12`) page table hierarchy in implicit system memory (`SegmentId = 0`).
-/// WDDM `dxgmms2` rejects Aperture segments (`Flags.Aperture == 1`) as `PageTableSegmentId`.
+/// matching native Blackwell `GMMU_FMT_VERSION_3` 47-bit hierarchy in implicit system memory (`SegmentId = 0`):
+/// - Level 0 (`PT_4K`): 9 index bits (`[20:12]`, 512 x 8 B = 4 KiB)
+/// - Level 1 (`PD0` dual PDE): 8 index bits (`[28:21]`, 256 x 16 B = 4 KiB)
+/// - Level 2 (`PD1`): 9 index bits (`[37:29]`, 512 x 8 B = 4 KiB)
+/// - Level 3 (`PD2` root): 9 index bits (`[46:38]`, 512 x 8 B = 4 KiB)
 pub fn fill_page_table_level_desc(level_index: u16, out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 0x14 || level_index >= 4 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
-    // +0x00: PageTableIndexBitCount = 9 (512 entries per level, 4*9 + 12 = 48 VA bits)
-    out[0x00..0x04].copy_from_slice(&9u32.to_le_bytes());
+    let idx_bits: u32 = if level_index == 1 { 8 } else { 9 };
+    // +0x00: PageTableIndexBitCount (9, 8, 9, 9 + 12 = 47 VA bits)
+    out[0x00..0x04].copy_from_slice(&idx_bits.to_le_bytes());
     // +0x04: PageTableSegmentId = 0 (implicit CPU-accessible system memory segment)
     out[0x04..0x08].copy_from_slice(&0u32.to_le_bytes());
     // +0x08: PagingProcessPageTableSegmentId = 0 (implicit system memory segment)
     out[0x08..0x0c].copy_from_slice(&0u32.to_le_bytes());
-    // +0x0c: PageTableSizeInBytes = 4096 (512 * 8B PTE/PDE)
+    // +0x0c: PageTableSizeInBytes = 4096 (512*8B or 256*16B)
     out[0x0c..0x10].copy_from_slice(&0x1000u32.to_le_bytes());
     // +0x10: PageTableAlignmentInBytes = 4096
     out[0x10..0x14].copy_from_slice(&0x1000u32.to_le_bytes());
@@ -1311,8 +1356,9 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
     let (eng_type, name): (u32, &[u8]) = match node_ordinal {
         0 => (1, b"3D"),
         1 => (5, b"Copy"),
-        2 => (2, b"VideoDecode"),
-        3 => (3, b"VideoEncode"),
+        2 => (5, b"Paging"),
+        3 => (2, b"VideoDecode"),
+        4 => (3, b"VideoEncode"),
         _ => (7, b"Compute"),
     };
     out[0..4].copy_from_slice(&eng_type.to_le_bytes());
@@ -1341,8 +1387,8 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x000..0x008].copy_from_slice(&0x0000_FFFF_FFFF_FFFFu64.to_le_bytes());
     // +0x008: MaxAllocationListSlotId
     out[0x008..0x00C].copy_from_slice(&0x1000u32.to_le_bytes());
-    // +0x010: ApertureSegmentCommitLimit (0 for WDDM 2.0 GpuVA without legacy aperture segments)
-    out[0x010..0x018].copy_from_slice(&0u64.to_le_bytes());
+    // +0x010: ApertureSegmentCommitLimit (8 GiB shared system memory commit ceiling)
+    out[0x010..0x018].copy_from_slice(&0x0000_0002_0000_0000u64.to_le_bytes());
     // +0x018: MaxPointerWidth / +0x01c: MaxPointerHeight / +0x020: PointerCaps (Monochrome|Color)
     out[0x018..0x01C].copy_from_slice(&64u32.to_le_bytes());
     out[0x01C..0x020].copy_from_slice(&64u32.to_le_bytes());
@@ -1354,12 +1400,12 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
     // +0x044: MemoryManagementCaps (DedicatedPagingEngine bit 1 | VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x62)
     out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
-    // +0x048: MemoryManagementCaps.PagingNode = 1
-    out[0x048..0x04C].copy_from_slice(&1u32.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 2 (node 0 = 3D, node 1 = Paging/Copy)
-    out[0x04C..0x050].copy_from_slice(&2u32.to_le_bytes());
-    // +0x150: WDDMVersion = DXGKDDI_WDDMv2_4 (0x2400, enables KMTQAITYPE_ADAPTERPERFDATA / live temp)
-    out[0x150..0x154].copy_from_slice(&0x2400u32.to_le_bytes());
+    // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
+    out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 3 (node 0 = 3D, node 1 = Copy, node 2 = Paging)
+    out[0x04C..0x050].copy_from_slice(&3u32.to_le_bytes());
+    // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
+    out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
     if out.len() >= 0x218 {
         // +0x210: GraphicsPreemptionGranularity = DMA_BUFFER_BOUNDARY (100)
         // +0x214: ComputePreemptionGranularity  = DMA_BUFFER_BOUNDARY (100)
@@ -1385,8 +1431,8 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 0x28 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    // +0x00: NbSegment = 1 (local VRAM; implicit segment 0 is system memory in WDDM 2.0 GpuVA)
-    out[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+    // +0x00: NbSegment = 2 (Segment 1 = local VRAM BAR1; Segment 2 = coherent SysMem Aperture)
+    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
     // +0x10: PagingBufferSegmentId = 0 (implicit system memory)
     out[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
     // +0x14: PagingBufferSize = 64 KiB
@@ -1403,6 +1449,7 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
 
 /// Populates one x64 WDK `DXGK_SEGMENTDESCRIPTOR4` entry (`0x58`..`0x68` B):
 /// - `seg_index == 0` (SegmentId 1): Local VRAM segment backed by live PCIe BAR1
+/// - `seg_index == 1` (SegmentId 2): Shared system memory segment (`PopulatedFromSystemMemory | NonLocalBudgetGroup`)
 pub fn fill_segment_descriptor4(
     seg_index: u32,
     bar1_phys: u64,
@@ -1421,9 +1468,10 @@ pub fn fill_segment_descriptor4(
             } else {
                 0x0008_0000
             };
-            // Report actual BAR1 VRAM aperture size (32 GiB on ReBAR RTX 5090), floor 256 MiB.
+            // Report usable BAR1 VRAM aperture size capped at 30 GiB on 32 GiB RTX 5090
+            // so WDDM allocations stay cleanly below top-of-VRAM GSP-RM WPR2/FRTS/heap.
             let sz: u64 = if bar1_size >= 0x10_0000 {
-                bar1_size
+                bar1_size.min(0x0000_0007_8000_0000)
             } else {
                 0x1000_0000
             };
@@ -1432,6 +1480,19 @@ pub fn fill_segment_descriptor4(
             out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
             out[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
             out[0x28..0x30].copy_from_slice(&bar1_phys.to_le_bytes());
+        }
+        1 => {
+            // Aperture (0x1) | CacheCoherent (0x10) | NonLocalBudgetGroup (0x100000).
+            // Under WDDM 2.0 GpuMmuSupported without AccessedPhysically, VidMm automatically
+            // upgrades allocations targeting this aperture segment to implicit system memory
+            // (SegmentId = 0) with real host physical PFNs, including ExistingSysMem.
+            let flags: u32 = 0x0010_0011;
+            let sz: u64 = 0x0000_0002_0000_0000; // 8 GiB shared system memory aperture
+            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
+            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
+            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
+            out[0x18..0x20].copy_from_slice(&sz.to_le_bytes());
+            out[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
         }
         _ => return Err(NvStatus::INVALID_ARGUMENT),
     }
@@ -2603,13 +2664,13 @@ mod tests {
             0x140
         );
 
-        // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 48-bit) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
+        // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 47-bit for GB202) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
         let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
-            (48, 4)
+            (47, 4)
         );
 
         let mut pt_raw = [0u8; 0x14];
@@ -2628,16 +2689,16 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            2
+            3
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
-            0x2400
+            0x2600
         );
 
         let mut seg_hdr = [0u8; 0x28];
         fill_query_segment4_header(&mut seg_hdr).unwrap();
-        assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
         assert_eq!(
             u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
             0x58
@@ -2654,7 +2715,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
-        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 3); // VideoEncode
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 2); // Copy
     }
 
     #[test]
@@ -2889,7 +2950,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb998..0xb99c].try_into().unwrap()),
-            7
+            11
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb99c..0xb9a0].try_into().unwrap()),

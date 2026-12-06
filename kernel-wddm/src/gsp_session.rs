@@ -1817,25 +1817,18 @@ impl GspRuntimeSession {
         Err(NvStatus::TIMEOUT)
     }
 
-    /// Forwards one flat `NV0080` or `NV2080` RM control live to RTX 5090 GSP-RM using the
-    /// internal GSP shadow handles `(internal_client, internal_device / internal_subdevice)`.
+    /// Forwards one flat RM control live to RTX 5090 GSP-RM targeting an arbitrary `(client, object)`.
     #[inline(never)]
-    pub fn forward_rm_control_live(
+    pub fn forward_rm_control_obj_live(
         &mut self,
         bar0: &mut MappedBar0,
+        client: u32,
+        object: u32,
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
         use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
-        if !self.ready || self.static_info.internal_client == 0 {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        let target_obj = match cmd >> 16 {
-            0x0080 => self.static_info.internal_device,
-            0x2080 => self.internal_subdevice,
-            _ => return Err(NvStatus::NOT_SUPPORTED),
-        };
-        if target_obj == 0 {
+        if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let total = RM_CONTROL_HEADER_BYTES
@@ -1845,13 +1838,12 @@ impl GspRuntimeSession {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let req_hdr = RmControlHeader {
-            client: self.static_info.internal_client,
-            object: target_obj,
+            client,
+            object,
             cmd,
             status: 0,
             params_size: params.len() as u32,
         };
-        // Encode directly into a NonPagedPool scratch slice via `wire_buf` without growing stack.
         let encoded_len = {
             let mut hdr_bytes = [0u8; RM_CONTROL_HEADER_BYTES];
             hdr_bytes[0x00..0x04].copy_from_slice(&req_hdr.client.to_le_bytes());
@@ -1946,6 +1938,165 @@ impl GspRuntimeSession {
         Err(NvStatus::TIMEOUT)
     }
 
+    /// Forwards one flat `NV0080` or `NV2080` RM control live to RTX 5090 GSP-RM using the
+    /// internal GSP shadow handles `(internal_client, internal_device / internal_subdevice)`.
+    #[inline(never)]
+    pub fn forward_rm_control_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        let target_obj = match cmd >> 16 {
+            0x0080 => self.static_info.internal_device,
+            0x2080 => self.internal_subdevice,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
+        self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            target_obj,
+            cmd,
+            params,
+        )
+    }
+
+    /// Allocates an RM object live on RTX 5090 GSP-RM (`func::GSP_RM_ALLOC = 0x67`, `RmAllocHeader`).
+    #[inline(never)]
+    pub fn forward_rm_alloc_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RM_ALLOC_HEADER_BYTES};
+        if !self.ready || client == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let total = RM_ALLOC_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > self.wire_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let req_hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status: 0,
+            params_size: params.len() as u32,
+        };
+        let encoded_len = req_hdr
+            .encode(params, &mut self.wire_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_ALLOC, encoded_len)?;
+        let dl = now_us().saturating_add(500_000);
+        while now_us() < dl {
+            let left = dl.saturating_sub(now_us());
+            match self.recv_msg_620(bar0, left.min(25_000))? {
+                None => {}
+                Some(Msg620::Rpc(rpc, plen))
+                    if rpc.function == func::GSP_RM_ALLOC && rpc.sequence == seq =>
+                {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    if rpc.rpc_result != 0 {
+                        return Ok(NvStatus(rpc.rpc_result));
+                    }
+                    if plen < RM_ALLOC_HEADER_BYTES || pstart + plen > self.scratch.len() {
+                        return Err(NvStatus::INVALID_DATA);
+                    }
+                    let (rep_hdr, rep_params) =
+                        RmAllocHeader::decode(&self.scratch[pstart..pstart + plen])
+                            .map_err(|_| NvStatus::INVALID_DATA)?;
+                    let copy_len = rep_params.len().min(params.len());
+                    params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
+                    return Ok(NvStatus(rep_hdr.status));
+                }
+                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let mut seq_host = LiveSequencerHost {
+                        bar0,
+                        saved: [0; REG_SAVE_AREA_LEN],
+                    };
+                    let _ = gsp_sequencer::execute_rpc_sequencer(
+                        &mut seq_host,
+                        &self.scratch[pstart..pstart + plen],
+                    );
+                }
+                _ => {}
+            }
+        }
+        Err(NvStatus::TIMEOUT)
+    }
+
+    /// Frees an RM object live on RTX 5090 GSP-RM (`func::FREE = 0x0a`, `FreePayload`).
+    #[inline(never)]
+    pub fn forward_rm_free_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_rpc::{FreePayload, FREE_PAYLOAD_BYTES};
+        if !self.ready || client == 0 || object == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let req = FreePayload {
+            client,
+            parent,
+            object,
+            status: 0,
+        };
+        let encoded_len = req
+            .encode(&mut self.wire_buf[..FREE_PAYLOAD_BYTES])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let seq = self.push_wire_rpc(Some(bar0), func::FREE, encoded_len)?;
+        let dl = now_us().saturating_add(500_000);
+        while now_us() < dl {
+            let left = dl.saturating_sub(now_us());
+            match self.recv_msg_620(bar0, left.min(25_000))? {
+                None => {}
+                Some(Msg620::Rpc(rpc, plen))
+                    if rpc.function == func::FREE && rpc.sequence == seq =>
+                {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    if rpc.rpc_result != 0 {
+                        return Ok(NvStatus(rpc.rpc_result));
+                    }
+                    if plen >= FREE_PAYLOAD_BYTES
+                        && pstart + FREE_PAYLOAD_BYTES <= self.scratch.len()
+                    {
+                        let st = u32::from_le_bytes(
+                            self.scratch[pstart + 0x0c..pstart + 0x10]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        return Ok(NvStatus(st));
+                    }
+                    return Ok(NvStatus::OK);
+                }
+                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let mut seq_host = LiveSequencerHost {
+                        bar0,
+                        saved: [0; REG_SAVE_AREA_LEN],
+                    };
+                    let _ = gsp_sequencer::execute_rpc_sequencer(
+                        &mut seq_host,
+                        &self.scratch[pstart..pstart + plen],
+                    );
+                }
+                _ => {}
+            }
+        }
+        Err(NvStatus::TIMEOUT)
+    }
+
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
     /// from the live RTX 5090 GSP-RM via `NV2080_CTRL_CMD_THERM_POLICY_GET_STATUS` (`0x2080_852b`,
     /// `0xcfc` B). Uses caller-provided NonPagedPool `params_buf` to keep stack usage minimal.
@@ -1976,6 +2127,85 @@ impl GspRuntimeSession {
                 Some(deci_c)
             }
             _ => None,
+        }
+    }
+
+    /// Drains any pending asynchronous GSP-RM events from `msgq` and logs them to `klog`
+    /// (exposes `MMU_FAULT_QUEUED 0x1005`, `RC_TRIGGERED 0x1004`, `OS_ERROR_LOG 0x1006`).
+    #[inline(never)]
+    pub fn drain_events_to_klog(&mut self, bar0: &mut MappedBar0) {
+        if !self.ready {
+            return;
+        }
+        let mut n = 0u32;
+        while n < 16 && self.msgq_used(bar0) > 0 {
+            match self.recv_msg_620(bar0, 1_000) {
+                Ok(Some(Msg620::Rpc(rpc, plen))) => {
+                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let rd = |off: usize| -> u32 {
+                        if plen >= off + 4 && pstart + off + 4 <= self.scratch.len() {
+                            u32::from_le_bytes(
+                                self.scratch[pstart + off..pstart + off + 4]
+                                    .try_into()
+                                    .unwrap(),
+                            )
+                        } else {
+                            0
+                        }
+                    };
+                    if rpc.function != event::GSP_POST_NOCAT_RECORD {
+                        klog::record(
+                            b"GspEvt",
+                            u64::from(rpc.function),
+                            u64::from(rd(0)),
+                            u64::from(rd(4)),
+                            u64::from(rd(8)),
+                        );
+                    }
+                    if rpc.function == event::OS_ERROR_LOG
+                        && plen > 0x10
+                        && pstart + plen <= self.scratch.len()
+                    {
+                        klog::record_str(b"GspErr", &self.scratch[pstart + 0x10..pstart + plen]);
+                    }
+                    if rpc.function == event::RC_TRIGGERED
+                        || rpc.function == event::MMU_FAULT_QUEUED
+                    {
+                        klog::record(
+                            b"GspEvt2",
+                            u64::from(rd(12)),
+                            u64::from(rd(16)),
+                            u64::from(rd(20)),
+                            u64::from(rd(24)),
+                        );
+                        klog::record(
+                            b"GspFlt",
+                            u64::from(rd(28)),
+                            u64::from(rd(32)),
+                            u64::from(rd(36)),
+                            u64::from(rd(48)),
+                        );
+                        klog::record(
+                            b"GspFlt2",
+                            u64::from(rd(52)),
+                            u64::from(rd(56)),
+                            u64::from(rd(40)),
+                            u64::from(rd(44)),
+                        );
+                    }
+                }
+                Ok(Some(Msg620::GmcApi(hdr, plen))) => {
+                    klog::record(
+                        b"GspGmc",
+                        u64::from(hdr.command),
+                        plen as u64,
+                        u64::from(hdr.param),
+                        0,
+                    );
+                }
+                _ => break,
+            }
+            n += 1;
         }
     }
 

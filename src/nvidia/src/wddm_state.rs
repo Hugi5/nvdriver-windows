@@ -13,10 +13,10 @@ use crate::gpu::MmioAccess;
 use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
 use nv_win_abi::NvStatus;
 
-pub const MAX_WDDM_DEVICES: usize = 32;
-pub const MAX_WDDM_ALLOCATIONS: usize = 128;
-pub const MAX_WDDM_CONTEXTS: usize = 64;
-pub const MAX_WDDM_PROCESSES: usize = 32;
+pub const MAX_WDDM_DEVICES: usize = 64;
+pub const MAX_WDDM_ALLOCATIONS: usize = 1024;
+pub const MAX_WDDM_CONTEXTS: usize = 128;
+pub const MAX_WDDM_PROCESSES: usize = 64;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
 pub const MAX_HOST_APERTURE_MAPS: usize = 32;
 pub const MAX_PENDING_FENCES: usize = 32;
@@ -306,18 +306,14 @@ impl WddmState {
         &mut self,
         desc: &WddmAllocationDesc,
     ) -> Result<WddmAllocationEntry, NvStatus> {
-        if !self
-            .devices
-            .iter()
-            .any(|d| d.in_use && d.handle == desc.device_handle)
+        if desc.device_handle != 0
+            && !self
+                .devices
+                .iter()
+                .any(|d| d.in_use && d.handle == desc.device_handle)
         {
             return Err(NvStatus::INVALID_CLIENT);
         }
-        let slot = self
-            .allocations
-            .iter_mut()
-            .find(|a| !a.in_use)
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let handle = self.next_alloc_handle;
         self.next_alloc_handle = self.next_alloc_handle.wrapping_add(1);
         let align = desc.alignment.max(0x1000);
@@ -339,7 +335,9 @@ impl WddmState {
             pitch: desc.pitch,
             format: desc.format,
         };
-        *slot = entry;
+        if let Some(slot) = self.allocations.iter_mut().find(|a| !a.in_use) {
+            *slot = entry;
+        }
         Ok(entry)
     }
 

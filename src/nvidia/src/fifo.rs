@@ -4,8 +4,11 @@
 use crate::gpu::MmioAccess;
 use crate::mmu::Aperture;
 
-/// Turing–Blackwell BAR0 user-mode work-submit doorbell (`NV_USERMODE_NOTIFY_CHANNEL_PENDING`).
+/// Volta/legacy BAR0 user-mode work-submit doorbell (`NV_USERMODE_NOTIFY_CHANNEL_PENDING`).
 pub const NV_USERMODE_NOTIFY_CHANNEL_PENDING: u32 = 0x0081_0090;
+/// Turing–Blackwell (`GB202`) bare-metal PF BAR0 work-submit doorbell
+/// (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0x00B8_0000) + NV_VIRTUAL_FUNCTION_DOORBELL (0x30090)`).
+pub const NV_VIRTUAL_FUNCTION_DOORBELL_BAR0: u32 = 0x00BB_0090;
 /// `NV_PFIFO_RUNLIST_SUBMIT` / `BASE` registers (Volta/Pre-GSP).
 pub const USERD_BYTES: usize = 512;
 pub const USERD_GP_GET: u64 = 0x88;

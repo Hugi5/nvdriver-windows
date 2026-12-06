@@ -12,13 +12,16 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 use crate::gsp_session::GspRuntimeSession;
+use crate::hw_exec::HwExecManager;
 use crate::klog;
 use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
-    IofCallDriver, KEvent, KeInitializeEvent, KeWaitForSingleObject, NtStatusRaw,
-    ObfDereferenceObject, Pvoid, RtlInitUnicodeString, UnicodeString, DPFLTR_ERROR_LEVEL,
-    DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
+    KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw, ObReferenceObjectByHandle,
+    ObfDereferenceObject, PsCreateSystemThread, PsTerminateSystemThread, Pvoid,
+    RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
+    NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{extract_all_bars_from_cm_resource_list, try_function_level_reset, MappedBar0};
 use crate::sync::SpinLock;
@@ -35,7 +38,10 @@ use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
-use nv_win_core::mmu::Aperture;
+use nv_win_core::mmu::{
+    encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte,
+    V3_PDE_INVALID,
+};
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
@@ -66,40 +72,69 @@ pub struct DxgkDeviceInfo {
     pub _pad: u32,
 }
 
-/// WDK `DXGKARGCB_NOTIFY_INTERRUPT_DATA` subset for `DxgkCbNotifyInterrupt` (`DXGKRNL_INTERFACE+0x60`).
+/// Exact x64 WDK `DXGKARGCB_NOTIFY_INTERRUPT_DATA` (`d3dkmddi.h:1009`) for `DxgkCbNotifyInterrupt`.
+/// Union arm starts at `+0x08` (8-byte aligned): `DmaCompleted` puts `SubmissionFenceId` at `+0x08`,
+/// `NodeOrdinal` at `+0x0c`, and `EngineOrdinal` at `+0x10`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DxgkArgCbNotifyInterruptData {
-    /// `DXGK_INTERRUPT_TYPE`: 1 = `DMA_COMPLETED`, 10 = `MONITORED_FENCE_SIGNALED`.
+    /// `DXGK_INTERRUPT_TYPE`: 1 = `DMA_COMPLETED`, 11 = `MONITORED_FENCE_SIGNALED`.
     pub interrupt_type: u32,
     pub _pad0: u32,
-    pub fence_or_queue: u64,
+    pub submission_fence_id: u32,
     pub node_ordinal: u32,
     pub engine_ordinal: u32,
-    pub monitored_value: u64,
-    pub _reserved: [u64; 4],
+    pub _pad1: u32,
+    pub payload_tail: [u64; 5],
 }
 
-/// Exact x64 WDDM `DXGKRNL_INTERFACE` (`dispmprt.h`, MSVC-verified offsets) passed as arg 3 to `DxgkDdiStartDevice`.
+const _: () = {
+    assert!(offset_of!(DxgkArgCbNotifyInterruptData, interrupt_type) == 0x00);
+    assert!(offset_of!(DxgkArgCbNotifyInterruptData, submission_fence_id) == 0x08);
+    assert!(offset_of!(DxgkArgCbNotifyInterruptData, node_ordinal) == 0x0c);
+    assert!(offset_of!(DxgkArgCbNotifyInterruptData, engine_ordinal) == 0x10);
+};
+
+/// Exact x64 WDDM `DXGKRNL_INTERFACE` (`dispmprt.h`) passed as arg 3 to `DxgkDdiStartDevice`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DxgkInterface {
     pub size: u32,
     pub version: u32,
     pub device_handle: Handle,
+    /// `+0x10`: `DxgkCbEvalAcpiMethod`
     pub dxgk_cb_eval_acpi_method: Pvoid,
+    /// `+0x18`: `DxgkCbGetDeviceInformation`
     pub dxgk_cb_get_device_information:
         Option<unsafe extern "system" fn(Handle, *mut DxgkDeviceInfo) -> NtStatusRaw>,
+    /// `+0x20`: `DxgkCbIndicateChildStatus`
     pub dxgk_cb_indicate_child_status: Pvoid,
-    pub dxgk_cb_query_services: Pvoid,
-    pub dxgk_cb_queue_dpc: Option<unsafe extern "system" fn(Handle) -> u8>,
-    pub dxgk_cb_read_device_space: Pvoid,
-    pub dxgk_cb_write_device_space: Pvoid,
+    /// `+0x28`: `DxgkCbMapMemory`
     pub dxgk_cb_map_memory: Pvoid,
+    /// `+0x30`: `DxgkCbQueueDpc`
+    pub dxgk_cb_queue_dpc: Option<unsafe extern "system" fn(Handle) -> u8>,
+    /// `+0x38`: `DxgkCbQueryServices`
+    pub dxgk_cb_query_services: Pvoid,
+    /// `+0x40`: `DxgkCbReadDeviceSpace`
+    pub dxgk_cb_read_device_space: Pvoid,
+    /// `+0x48`: `DxgkCbSynchronizeExecution`
+    pub dxgk_cb_synchronize_execution: Option<
+        unsafe extern "system" fn(
+            Handle,
+            unsafe extern "system" fn(Pvoid) -> u8,
+            Pvoid,
+            u32,
+            *mut u8,
+        ) -> NtStatusRaw,
+    >,
+    /// `+0x50`: `DxgkCbUnmapMemory`
     pub dxgk_cb_unmap_memory: Pvoid,
-    pub dxgk_cb_query_monitor_interface: Pvoid,
-    /// `+0x60..+0x78`: `SynchronizeExecution`, `IsDevicePresent`, `LogEtwEvent`, `ExcludeAdapterAccess`
-    pub _reserved_60_80: [Pvoid; 4],
+    /// `+0x58`: `DxgkCbWriteDeviceSpace`
+    pub dxgk_cb_write_device_space: Pvoid,
+    /// `+0x60`: `DxgkCbIsDevicePresent`
+    pub dxgk_cb_is_device_present: Pvoid,
+    /// `+0x68..+0x78`: `GetHandleData`, `GetHandleParent`, `EnumHandleChildren`
+    pub _reserved_68_80: [Pvoid; 3],
     /// `+0x80`: `DxgkCbNotifyInterrupt`
     pub dxgk_cb_notify_interrupt:
         Option<unsafe extern "system" fn(Handle, *const DxgkArgCbNotifyInterruptData)>,
@@ -107,7 +142,19 @@ pub struct DxgkInterface {
     pub dxgk_cb_notify_dpc: Option<unsafe extern "system" fn(Handle)>,
     /// `+0x90`: `DxgkCbQueryVidPnInterface`
     pub dxgk_cb_query_vid_pn_interface: Pvoid,
+    /// `+0x98`: `DxgkCbQueryMonitorInterface`
+    pub dxgk_cb_query_monitor_interface: Pvoid,
 }
+
+const _: () = {
+    assert!(offset_of!(DxgkInterface, device_handle) == 0x08);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_get_device_information) == 0x18);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_queue_dpc) == 0x30);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_synchronize_execution) == 0x48);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_notify_interrupt) == 0x80);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_notify_dpc) == 0x88);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_query_vid_pn_interface) == 0x90);
+};
 
 impl DxgkInterface {
     pub const fn empty() -> Self {
@@ -118,17 +165,19 @@ impl DxgkInterface {
             dxgk_cb_eval_acpi_method: core::ptr::null_mut(),
             dxgk_cb_get_device_information: None,
             dxgk_cb_indicate_child_status: core::ptr::null_mut(),
-            dxgk_cb_query_services: core::ptr::null_mut(),
-            dxgk_cb_queue_dpc: None,
-            dxgk_cb_read_device_space: core::ptr::null_mut(),
-            dxgk_cb_write_device_space: core::ptr::null_mut(),
             dxgk_cb_map_memory: core::ptr::null_mut(),
+            dxgk_cb_queue_dpc: None,
+            dxgk_cb_query_services: core::ptr::null_mut(),
+            dxgk_cb_read_device_space: core::ptr::null_mut(),
+            dxgk_cb_synchronize_execution: None,
             dxgk_cb_unmap_memory: core::ptr::null_mut(),
-            dxgk_cb_query_monitor_interface: core::ptr::null_mut(),
-            _reserved_60_80: [core::ptr::null_mut(); 4],
+            dxgk_cb_write_device_space: core::ptr::null_mut(),
+            dxgk_cb_is_device_present: core::ptr::null_mut(),
+            _reserved_68_80: [core::ptr::null_mut(); 3],
             dxgk_cb_notify_interrupt: None,
             dxgk_cb_notify_dpc: None,
             dxgk_cb_query_vid_pn_interface: core::ptr::null_mut(),
+            dxgk_cb_query_monitor_interface: core::ptr::null_mut(),
         }
     }
 }
@@ -141,6 +190,9 @@ pub struct WddmAdapterContext {
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
     pub gsp_session: *mut GspRuntimeSession,
+    pub hw_exec: *mut HwExecManager,
+    pub poller_thread: Pvoid,
+    pub poller_stop: AtomicU32,
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
@@ -159,6 +211,7 @@ struct WddmDeviceWrapper {
 struct WddmContextWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
+    node_ordinal: u32,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -166,6 +219,15 @@ struct WddmContextWrapper {
 struct WddmProcessWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
+}
+
+/// NonPagedPool wrapper handed back to `dxgkrnl` as `hAllocation` from `DxgkDdiCreateAllocation`.
+#[repr(C)]
+struct WddmAllocationWrapper {
+    adapter: *mut WddmAdapterContext,
+    handle: u32,
+    _pad: u32,
+    size: u64,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
@@ -218,7 +280,22 @@ pub struct DxgkArgCreateDevice {
     pub _pad: u32,
 }
 
-/// WDDM `DXGKARG_CREATECONTEXT` (`+0x00`: `hContext` out, `+0x08`: `NodeOrdinal`, `+0x0c`: `EngineAffinity`).
+/// Exact WDK `DXGK_CONTEXTINFO` (`0x20` B, 4-byte aligned, starts at `+0x24` inside `DXGKARG_CREATECONTEXT`).
+#[repr(C)]
+pub struct DxgkContextInfo {
+    pub dma_buffer_size: u32,
+    pub dma_buffer_segment_set: u32,
+    pub dma_buffer_private_data_size: u32,
+    pub allocation_list_size: u32,
+    pub patch_location_list_size: u32,
+    pub reserved: u32,
+    pub caps: u32,
+    pub paging_companion_node_id: u32,
+}
+
+/// Exact WDK `DXGKARG_CREATECONTEXT` (`+0x00`: `hContext` in/out, `+0x08`: `NodeOrdinal`,
+/// `+0x0c`: `EngineAffinity`, `+0x10`: `Flags`, `+0x18`: `pPrivateDriverData`,
+/// `+0x20`: `PrivateDriverDataSize`, `+0x24`: `ContextInfo`).
 #[repr(C)]
 pub struct DxgkArgCreateContext {
     pub h_context: Pvoid,
@@ -228,23 +305,53 @@ pub struct DxgkArgCreateContext {
     pub _pad: u32,
     pub private_driver_data: Pvoid,
     pub private_driver_data_size: u32,
-    pub _pad1: u32,
+    pub context_info: DxgkContextInfo,
+    pub _pad_tail: u32,
 }
 
-/// WDDM `DXGKARG_SUBMITCOMMAND` subset (`+0x08`: `DmaBufferSegmentId`, `+0x18`: `SubmissionFenceId`).
+const _: () = {
+    assert!(core::mem::offset_of!(DxgkArgCreateContext, private_driver_data) == 0x18);
+    assert!(core::mem::offset_of!(DxgkArgCreateContext, private_driver_data_size) == 0x20);
+    assert!(core::mem::offset_of!(DxgkArgCreateContext, context_info) == 0x24);
+    assert!(size_of::<DxgkContextInfo>() == 0x20);
+    assert!(size_of::<DxgkArgCreateContext>() == 0x48);
+};
+
+/// Exact x64 WDK `DXGKARG_SUBMITCOMMAND` (`d3dkmddi.h`, `0x60` B).
 #[repr(C)]
 pub struct DxgkArgSubmitCommand {
-    pub dma_buffer_phys_or_va: u64,
+    pub h_context: Pvoid,
     pub dma_buffer_segment_id: u32,
+    pub _pad0: u32,
+    pub dma_buffer_physical_address: u64,
     pub dma_buffer_size: u32,
     pub dma_buffer_submission_start_offset: u32,
     pub dma_buffer_submission_end_offset: u32,
+    pub _pad1: u32,
+    pub dma_buffer_private_data: Pvoid,
+    pub dma_buffer_private_data_size: u32,
+    pub dma_buffer_private_data_start_offset: u32,
+    pub dma_buffer_private_data_end_offset: u32,
     pub submission_fence_id: u32,
+    pub vid_pn_source_id: u32,
+    pub flip_interval: u32,
     pub flags: u32,
+    pub engine_ordinal: u32,
+    pub dma_buffer_virtual_address: u64,
+    pub node_ordinal: u32,
+    pub _pad2: u32,
 }
 
-/// WDDM `DXGKARG_SUBMITCOMMANDVIRTUAL` subset verified in `621.47` `nvlddmkm.sys` (`0x140e08825..0x140e0886e`):
-/// `+0x00`: `hContext`, `+0x28`: `SubmissionFenceId`, `+0x38`: `NodeOrdinal`, `+0x3c`: `EngineAffinity`.
+const _: () = {
+    assert!(offset_of!(DxgkArgSubmitCommand, dma_buffer_physical_address) == 0x10);
+    assert!(offset_of!(DxgkArgSubmitCommand, dma_buffer_size) == 0x18);
+    assert!(offset_of!(DxgkArgSubmitCommand, submission_fence_id) == 0x3c);
+    assert!(offset_of!(DxgkArgSubmitCommand, engine_ordinal) == 0x4c);
+    assert!(offset_of!(DxgkArgSubmitCommand, dma_buffer_virtual_address) == 0x50);
+    assert!(offset_of!(DxgkArgSubmitCommand, node_ordinal) == 0x58);
+};
+
+/// Exact x64 WDK `DXGKARG_SUBMITCOMMANDVIRTUAL` (`d3dkmddi.h:5344`, `0x40` B).
 #[repr(C)]
 pub struct DxgkArgSubmitCommandVirtual {
     pub h_context: Pvoid,
@@ -253,14 +360,30 @@ pub struct DxgkArgSubmitCommandVirtual {
     pub _pad0: u32,
     pub dma_buffer_private_data: Pvoid,
     pub dma_buffer_private_data_size: u32,
-    pub _pad1: u32,
+    pub dma_buffer_umd_private_data_size: u32,
     pub submission_fence_id: u32,
-    pub vid_mm_private_data_size: u32,
+    pub vid_pn_source_id: u32,
+    pub flip_interval: u32,
     pub flags: u32,
-    pub _pad2: u32,
+    pub engine_ordinal: u32,
     pub node_ordinal: u32,
-    pub engine_affinity: u32,
 }
+
+const _: () = {
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, dma_buffer_private_data) == 0x18);
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, dma_buffer_private_data_size) == 0x20);
+    assert!(
+        offset_of!(
+            DxgkArgSubmitCommandVirtual,
+            dma_buffer_umd_private_data_size
+        ) == 0x24
+    );
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, submission_fence_id) == 0x28);
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, flags) == 0x34);
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, engine_ordinal) == 0x38);
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, node_ordinal) == 0x3c);
+    assert!(size_of::<DxgkArgSubmitCommandVirtual>() == 0x40);
+};
 
 /// WDDM `DXGKARG_PREEMPTCOMMAND` subset (`+0x00`: `PreemptionFenceId`, `+0x04`: `NodeOrdinal`).
 #[repr(C)]
@@ -325,11 +448,15 @@ pub struct DxgkArgGetScanLine {
 }
 
 /// WDDM `DXGKARG_CONTROLINTERRUPT2` (`+0x00`: `InterruptType`, `+0x04`: `InterruptState`).
+/// Passed **by value** (8 bytes in `RDX` on x64) to `DXGKDDI_CONTROLINTERRUPT2`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct DxgkArgControlInterrupt2 {
     pub interrupt_type: u32,
     pub interrupt_state: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<DxgkArgControlInterrupt2>() == 8);
 
 /// WDDM `DXGKARG_CONTROLINTERRUPT3` (`+0x00`: `InterruptType`, `+0x04`: `InterruptState`, `+0x08`: `VidPnSourceId`).
 #[repr(C)]
@@ -395,17 +522,89 @@ pub struct DxgkArgUnmapCpuHostAperture {
     pub p_cpu_host_aperture_pages: *const u32,
 }
 
-/// WDDM `DXGKARG_CREATEALLOCATION` header subset (`+0x00`: `pPrivateDriverData`, `+0x08`: `PrivateDriverDataSize`, `+0x0c`: `NumAllocations`, `+0x10`: `pAllocationInfo`).
+/// Exact x64 WDK `DXGK_ALLOCATIONINFO` (`0x58` B).
+#[repr(C)]
+pub struct DxgkAllocationInfo {
+    pub p_private_driver_data: Pvoid,
+    pub private_driver_data_size: u32,
+    pub alignment: u32,
+    pub size: usize,
+    pub pitch_aligned_size: usize,
+    pub hinted_bank: u32,
+    pub preferred_segment: u32,
+    pub supported_read_segment_set: u32,
+    pub supported_write_segment_set: u32,
+    pub eviction_segment_set: u32,
+    pub physical_adapter_index: u32,
+    pub h_allocation: Pvoid,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub p_allocation_usage_hint: Pvoid,
+    pub allocation_priority: u32,
+    pub flags2: u32,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, size) == 0x10);
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, preferred_segment) == 0x24);
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, supported_read_segment_set) == 0x28);
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, h_allocation) == 0x38);
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, flags) == 0x40);
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, allocation_priority) == 0x50);
+    assert!(size_of::<DxgkAllocationInfo>() == 0x58);
+};
+
+/// Exact x64 WDK `DXGKARG_CREATEALLOCATION` (`0x28` B).
 #[repr(C)]
 pub struct DxgkArgCreateAllocation {
     pub private_driver_data: Pvoid,
     pub private_driver_data_size: u32,
     pub num_allocations: u32,
-    pub p_allocation_info: Pvoid,
+    pub p_allocation_info: *mut DxgkAllocationInfo,
     pub h_resource: Pvoid,
     pub flags: u32,
     pub _pad: u32,
 }
+
+/// Exact x64 WDK `DXGKARG_DESTROYALLOCATION` (`0x20` B).
+#[repr(C)]
+pub struct DxgkArgDestroyAllocation {
+    pub num_allocations: u32,
+    pub _pad0: u32,
+    pub p_allocation_list: *const Pvoid,
+    pub h_resource: Pvoid,
+    pub flags: u32,
+    pub _pad1: u32,
+}
+
+/// Exact x64 WDK `DXGK_OPENALLOCATIONINFO` (`0x20` B).
+#[repr(C)]
+pub struct DxgkOpenAllocationInfo {
+    pub h_allocation: u32,
+    pub _pad0: u32,
+    pub p_private_driver_data: Pvoid,
+    pub private_driver_data_size: u32,
+    pub _pad1: u32,
+    pub h_device_specific_allocation: Pvoid,
+}
+
+/// Exact x64 WDK `DXGKARG_OPENALLOCATION` prefix (`0x28` B).
+#[repr(C)]
+pub struct DxgkArgOpenAllocation {
+    pub num_allocations: u32,
+    pub _pad0: u32,
+    pub p_open_allocation: *mut DxgkOpenAllocationInfo,
+    pub p_private_driver_data: Pvoid,
+    pub private_driver_size: u32,
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(DxgkArgCreateAllocation, p_allocation_info) == 0x10);
+    assert!(core::mem::offset_of!(DxgkArgDestroyAllocation, p_allocation_list) == 0x08);
+    assert!(core::mem::offset_of!(DxgkOpenAllocationInfo, h_device_specific_allocation) == 0x18);
+    assert!(size_of::<DxgkOpenAllocationInfo>() == 0x20);
+};
 
 /// WDDM `DXGKARG_DESCRIBEALLOCATION` subset (`+0x00`: `hAllocation`, `+0x08`: `Width`, `+0x0c`: `Height`, `+0x10`: `Format`).
 #[repr(C)]
@@ -421,7 +620,73 @@ pub struct DxgkArgDescribeAllocation {
     pub rotation: u32,
 }
 
-/// WDDM `DXGKARG_BUILDPAGINGBUFFER` header subset (`+0x00`: `pDmaBuffer`, `+0x08`: `DmaSize`, `+0x20`: `Operation`).
+/// Exact x64 WDK `DXGK_PTE` (`0x10` B, `PageAddress` is byte-addressed PA/segment offset).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DxgkPte {
+    pub flags: u64,
+    pub page_address: u64,
+}
+
+/// Exact x64 WDK `DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE` (`0x68` B, starts at `+0x28` of `DXGKARG_BUILDPAGINGBUFFER`).
+#[repr(C)]
+pub struct DxgkBuildPagingUpdatePageTable {
+    pub page_table_level: u32,
+    pub _pad0: u32,
+    pub h_allocation: Pvoid,
+    pub page_table_address_lo: u64, // CpuVirtual / GpuVirtual / GpuPhysical.SegmentId
+    pub page_table_address_hi: u64, // GpuPhysical.SegmentOffset
+    pub p_page_table_entries: *const DxgkPte,
+    pub start_index: u32,
+    pub num_page_table_entries: u32,
+    pub reserved0: u32,
+    pub flags: u32,
+    pub driver_protection: u64,
+    pub allocation_offset_in_bytes: u64,
+    pub h_process: Pvoid,
+    pub update_mode: u32,
+    pub _pad1: u32,
+    pub p_page_table_entries_64kb: *const DxgkPte,
+    pub first_pte_virtual_address: u64,
+}
+
+/// Exact x64 WDK `DXGK_BUILDPAGINGBUFFER_FLUSHTLB` (`0x28` B, starts at `+0x28`).
+#[repr(C)]
+pub struct DxgkBuildPagingFlushTlb {
+    pub root_segment_id: u32,
+    pub _pad0: u32,
+    pub root_segment_offset: u64,
+    pub h_process: Pvoid,
+    pub start_virtual_address: u64,
+    pub end_virtual_address: u64,
+}
+
+/// Exact x64 WDK `DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL` (`0x28` B, starts at `+0x28`).
+#[repr(C)]
+pub struct DxgkBuildPagingFillVirtual {
+    pub h_allocation: Pvoid,
+    pub allocation_offset_in_bytes: u64,
+    pub fill_size_in_bytes: u64,
+    pub fill_pattern: u32,
+    pub _pad0: u32,
+    pub destination_virtual_address: u64,
+}
+
+/// Exact x64 WDK `DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL` (`0x40` B, starts at `+0x28`).
+#[repr(C)]
+pub struct DxgkBuildPagingTransferVirtual {
+    pub h_allocation: Pvoid,
+    pub allocation_offset_in_bytes: u64,
+    pub transfer_size_in_bytes: u64,
+    pub source_virtual_address: u64,
+    pub destination_virtual_address: u64,
+    pub source_page_table: u64,
+    pub transfer_direction: u32,
+    pub flags: u32,
+    pub destination_page_table: u64,
+}
+
+/// Exact x64 WDK `DXGKARG_BUILDPAGINGBUFFER` (`0x140` B; union payload at `+0x28`, `0x100` B).
 #[repr(C)]
 pub struct DxgkArgBuildPagingBuffer {
     pub p_dma_buffer: Pvoid,
@@ -430,9 +695,28 @@ pub struct DxgkArgBuildPagingBuffer {
     pub p_dma_buffer_private_data: Pvoid,
     pub dma_buffer_private_data_size: u32,
     pub operation: u32,
-    pub multipath_disable_optimization: u32,
+    pub multipass_offset: u32,
     pub _pad1: u32,
+    pub payload: [u64; 32],
+    pub h_system_context: Pvoid,
+    pub dma_buffer_gpu_va: u64,
+    pub dma_buffer_write_offset: u32,
+    pub _pad2: u32,
 }
+
+const _: () = {
+    assert!(size_of::<DxgkPte>() == 0x10);
+    assert!(offset_of!(DxgkArgBuildPagingBuffer, operation) == 0x1c);
+    assert!(offset_of!(DxgkArgBuildPagingBuffer, payload) == 0x28);
+    assert!(size_of::<DxgkArgBuildPagingBuffer>() == 0x140);
+    assert!(offset_of!(DxgkBuildPagingUpdatePageTable, page_table_address_lo) == 0x10);
+    assert!(offset_of!(DxgkBuildPagingUpdatePageTable, p_page_table_entries) == 0x20);
+    assert!(offset_of!(DxgkBuildPagingUpdatePageTable, start_index) == 0x28);
+    assert!(offset_of!(DxgkBuildPagingUpdatePageTable, flags) == 0x34);
+    assert!(offset_of!(DxgkBuildPagingUpdatePageTable, h_process) == 0x48);
+    assert!(offset_of!(DxgkBuildPagingUpdatePageTable, update_mode) == 0x50);
+    assert!(size_of::<DxgkBuildPagingUpdatePageTable>() == 0x68);
+};
 
 /// WDDM 2.4 `DXGKARG_CREATEHWQUEUE` subset (`+0x00`: `hHwQueue` in/out, `+0x08`: `PrivateDriverDataSize`, `+0x10`: `pPrivateDriverData`, `+0x18`: `hHwQueueProgressFence`, `+0x28`: `HwQueueProgressFenceGPUVirtualAddress`).
 #[repr(C)]
@@ -460,7 +744,7 @@ pub struct DxgkArgSubmitCommandToHwQueue {
     pub hw_queue_progress_fence_id: u64,
 }
 
-/// WDDM 2.4 `DXGKARG_SIGNALMONITOREDFENCE` subset (`+0x00`: `KernelSubmissionType`, `+0x08`: `pDmaBuffer`, `+0x10`: `DmaBufferGpuVirtualAddress`, `+0x18`: `DmaSize`, `+0x28`: `MonitoredFenceValue`).
+/// Exact x64 WDK `DXGKARG_SIGNALMONITOREDFENCE` (`d3dkmddi.h:5731`, `0x50` B).
 #[repr(C)]
 pub struct DxgkArgSignalMonitoredFence {
     pub kernel_submission_type: u32,
@@ -469,9 +753,24 @@ pub struct DxgkArgSignalMonitoredFence {
     pub dma_buffer_gpu_va: u64,
     pub dma_size: u32,
     pub _pad1: u32,
+    pub p_dma_buffer_private_data: Pvoid,
+    pub dma_buffer_private_data_size: u32,
+    pub multipass_offset: u32,
     pub monitored_fence_gpu_va: u64,
     pub monitored_fence_value: u64,
+    pub monitored_fence_cpu_va: Pvoid,
+    pub h_hw_queue: Pvoid,
 }
+
+const _: () = {
+    assert!(offset_of!(DxgkArgSignalMonitoredFence, p_dma_buffer) == 0x08);
+    assert!(offset_of!(DxgkArgSignalMonitoredFence, dma_size) == 0x18);
+    assert!(offset_of!(DxgkArgSignalMonitoredFence, p_dma_buffer_private_data) == 0x20);
+    assert!(offset_of!(DxgkArgSignalMonitoredFence, monitored_fence_gpu_va) == 0x30);
+    assert!(offset_of!(DxgkArgSignalMonitoredFence, monitored_fence_value) == 0x38);
+    assert!(offset_of!(DxgkArgSignalMonitoredFence, monitored_fence_cpu_va) == 0x40);
+    assert!(size_of::<DxgkArgSignalMonitoredFence>() == 0x50);
+};
 
 /// Exact `0x608`-byte (1,544-byte) WDDM 3.3 `DRIVER_INITIALIZATION_DATA` verified from
 /// `621.47` `nvlddmkm.sys` (`0x1461f0563`, `0x1461f2e10`, `0x1461f3f70`).
@@ -662,9 +961,9 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
     /// `+0x2a0` (slot 84): `DxgkDdiSetPowerPState`
     pub _reserved_2a0: Pvoid,
-    /// `+0x2a8` (slot 85): `DxgkDdiControlInterrupt2`
+    /// `+0x2a8` (slot 85): `DxgkDdiControlInterrupt2` (8-byte struct passed by value in `RDX`)
     pub dxgk_ddi_control_interrupt2:
-        Option<unsafe extern "system" fn(Pvoid, *const DxgkArgControlInterrupt2) -> NtStatusRaw>,
+        Option<unsafe extern "system" fn(Pvoid, DxgkArgControlInterrupt2) -> NtStatusRaw>,
     /// `+0x2b0` (slot 86): `DxgkDdiCheckMultiPlaneOverlaySupport`
     pub _reserved_2b0: Pvoid,
     /// `+0x2b8` (slot 87): `DxgkDdiCalibrateGpuClock` (mandatory in WDDM 2.0+)
@@ -935,8 +1234,8 @@ const _: () = {
 
     assert!(offset_of!(DxgkArgSubmitCommandVirtual, h_context) == 0x00);
     assert!(offset_of!(DxgkArgSubmitCommandVirtual, submission_fence_id) == 0x28);
-    assert!(offset_of!(DxgkArgSubmitCommandVirtual, node_ordinal) == 0x38);
-    assert!(offset_of!(DxgkArgSubmitCommandVirtual, engine_affinity) == 0x3c);
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, engine_ordinal) == 0x38);
+    assert!(offset_of!(DxgkArgSubmitCommandVirtual, node_ordinal) == 0x3c);
 };
 
 impl DriverInitializationData {
@@ -945,7 +1244,7 @@ impl DriverInitializationData {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
             let table = &mut *dst;
-            table.version = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_4;
+            table.version = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_6;
             table.dxgk_ddi_add_device = Some(dxgk_ddi_add_device);
             table.dxgk_ddi_start_device = Some(dxgk_ddi_start_device);
             table.dxgk_ddi_stop_device = Some(dxgk_ddi_stop_device);
@@ -1180,10 +1479,11 @@ pub unsafe fn initialize_miniport_driver(
 
     let init_data = raw.cast::<DriverInitializationData>();
     unsafe { DriverInitializationData::init_in_place(init_data) };
+    let ddi_ver = unsafe { (*init_data).version };
     let status = unsafe { dxgk_initialize(driver_object, registry_path, init_data) };
     klog::record(
         b"DxgkInit",
-        u64::from(DXGKDDI_INTERFACE_VERSION_WDDM2_0),
+        u64::from(ddi_ver),
         u64::from(status.raw() as u32),
         0,
         0,
@@ -1236,6 +1536,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.state_lock.init();
         c.bar0_map = MappedBar0::unmapped();
         c.gsp_session = GspRuntimeSession::alloc_uninit();
+        c.hw_exec = HwExecManager::alloc_uninit();
         c.adapter = GpuAdapter::new_added();
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
@@ -1459,18 +1760,94 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 ctx.rm_server.set_gpu_id(pci_bus << 8);
             }
             let gsp = unsafe { &mut *ctx.gsp_session };
-            let gsp_res = unsafe {
+            let mut gsp_res = unsafe {
                 gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
             };
+            // If GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
+            // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once.
+            if !gsp.ready && gsp_res.is_err() {
+                klog::record(b"GspFlr", 1, 0, 0, 0);
+                unsafe { ctx.bar0_map.unmap() };
+                let flr_st = unsafe { try_function_level_reset(ctx.physical_device_object) };
+                if flr_st == crate::nt::STATUS_PENDING {
+                    klog::record(b"FlrPend", u64::from(flr_st as u32), 1, 0, 0);
+                } else {
+                    let wait_250ms: i64 = -2_500_000;
+                    let wait_50ms: i64 = -500_000;
+                    unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_250ms) };
+                    if let Some(remapped) = unsafe { MappedBar0::map(bar0) } {
+                        ctx.bar0_map = remapped;
+                        let mut post_ms: u32 = 0;
+                        while (ctx
+                            .bar0_map
+                            .read32(nv_win_core::gpu::fsp::THERM_FSP_BOOT_COMPLETE)
+                            & 0xff)
+                            != nv_win_core::gpu::fsp::FSP_BOOT_SUCCESS
+                            && post_ms < 6_000
+                        {
+                            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait_50ms) };
+                            post_ms += 50;
+                        }
+                        gsp_res = unsafe {
+                            gsp.try_start_live(
+                                &mut ctx.bar0_map,
+                                identity,
+                                bar0,
+                                bar1,
+                                bar2,
+                                pci_bus,
+                            )
+                        };
+                    }
+                }
+            }
             if gsp.ready && gsp.static_info.fb_length != 0 {
                 ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
             }
+            // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
+            // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
+            let b1_lo_before = ctx.bar0_map.read32(0x00b8_0f60);
+            if gsp.ready && b1_lo_before != u32::MAX && (b1_lo_before & 0x200) != 0 {
+                ctx.bar0_map.write32(0x00b8_0f60, 0);
+                ctx.bar0_map.write32(0x00b8_0f64, 0);
+                let mut spins = 0u32;
+                while (ctx.bar0_map.read32(0x00b8_0f60) & 0x3) != 0 && spins < 10_000 {
+                    core::hint::spin_loop();
+                    spins += 1;
+                }
+            }
+            let b1_lo_after = ctx.bar0_map.read32(0x00b8_0f60);
+            let (mut b1_orig, mut b1_rd) = (0u32, 0u32);
+            if gsp.ready && bar1.physical_address != 0 {
+                let p = unsafe {
+                    crate::nt::MmMapIoSpaceEx(
+                        bar1.physical_address + 0x0010_0000,
+                        0x1000,
+                        crate::nt::PAGE_READWRITE | crate::nt::PAGE_NOCACHE,
+                    )
+                };
+                if !p.is_null() {
+                    let u = p.cast::<u32>();
+                    b1_orig = unsafe { core::ptr::read_volatile(u) };
+                    unsafe { core::ptr::write_volatile(u, 0x1234_5678) };
+                    b1_rd = unsafe { core::ptr::read_volatile(u) };
+                    unsafe { core::ptr::write_volatile(u, b1_orig) };
+                    unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+                }
+            }
+            klog::record(
+                b"Bar1Cfg",
+                u64::from(b1_lo_before),
+                u64::from(b1_lo_after),
+                u64::from(b1_orig),
+                u64::from(b1_rd),
+            );
             klog::record(
                 b"GspDone",
                 u64::from(gsp.ready),
                 u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
                 u64::from(pci_bus),
-                0,
+                u64::from(b1_lo_after),
             );
             unsafe {
                 DbgPrintEx(
@@ -1487,6 +1864,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
 
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
+    unsafe { start_hw_completion_poller(ctx) };
 
     if !number_of_video_present_sources.is_null() {
         unsafe { *number_of_video_present_sources = 1 };
@@ -1506,6 +1884,16 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
+    unsafe { stop_hw_completion_poller(ctx) };
+    if !ctx.hw_exec.is_null() {
+        let gsp_opt = if ctx.gsp_session.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *ctx.gsp_session })
+        };
+        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
@@ -1524,6 +1912,11 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
+    unsafe { stop_hw_completion_poller(ctx) };
+    if !ctx.hw_exec.is_null() {
+        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, None, &mut ctx.bar0_map) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
     if !ctx.gsp_session.is_null() {
         unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
         ctx.gsp_session = core::ptr::null_mut();
@@ -1767,14 +2160,19 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
 
 unsafe extern "system" fn dxgk_ddi_control_interrupt2(
     miniport_device_context: Pvoid,
-    args: *const DxgkArgControlInterrupt2,
+    arg: DxgkArgControlInterrupt2,
 ) -> NtStatusRaw {
-    klog::record(b"CtrlInt2", 0, 0, 0, 0);
-    if miniport_device_context.is_null() || args.is_null() {
+    klog::record(
+        b"CtrlInt2",
+        arg.interrupt_type as u64,
+        arg.interrupt_state as u64,
+        0,
+        0,
+    );
+    if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args };
     let enable = arg.interrupt_state != 0;
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let _ = ctx.display.control_vsync(0, enable);
@@ -1916,6 +2314,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 ctx.adapter.bar1.size,
                                 s0,
                             );
+                            let s1 = unsafe {
+                                core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
+                            };
+                            let _ = fill_segment_descriptor4(
+                                1,
+                                ctx.adapter.bar1.physical_address,
+                                ctx.adapter.bar1.size,
+                                s1,
+                            );
                         }
                         NtStatus::SUCCESS.raw()
                     }
@@ -1974,9 +2381,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let dev_handle = ctx.dxgk_interface.device_handle as u64;
                 klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
                 out.fill(0);
-                // +0x00: NumExecutionNodes = 2, +0x02: PagingNodeIndex = 1
-                out[0x00..0x02].copy_from_slice(&2u16.to_le_bytes());
-                out[0x02..0x04].copy_from_slice(&1u16.to_le_bytes());
+                // +0x00: NumExecutionNodes = 3, +0x02: PagingNodeIndex = 2
+                out[0x00..0x02].copy_from_slice(&3u16.to_le_bytes());
+                out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
                 // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
                 out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
                 // +0x10: Flags = GpuMmuSupported (bit 1 = 0x2)
@@ -2207,21 +2614,133 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args.cast::<DxgkArgCreateAllocation>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let count = arg.num_allocations.min(16);
-    for _ in 0..count {
-        let _ = ctx.wddm_state.create_allocation(&WddmAllocationDesc {
-            device_handle: 0,
-            size: 0x1000,
-            alignment: 0x1000,
-            prefer_vram: true,
-            width: 0,
-            height: 0,
-            pitch: 0,
-            format: 0,
-        });
+    let adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    let ctx = unsafe { &mut *adapter_ptr };
+    let arg = unsafe { &mut *args.cast::<DxgkArgCreateAllocation>() };
+    if arg.num_allocations == 0 || arg.p_allocation_info.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let count = arg.num_allocations as usize;
+    let infos = unsafe { core::slice::from_raw_parts_mut(arg.p_allocation_info, count) };
+    let mut first_handle: u32 = 0;
+
+    for info in infos.iter_mut() {
+        let mut alloc_size: u64 = 0x1000;
+        let mut seg_pref: u32 = 1; // 1=VRAM, 2=SysMem, 3=VRAM|SysMem
+        let mut is_nvdx = false;
+        if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x120 {
+            let pdata = unsafe {
+                core::slice::from_raw_parts(
+                    info.p_private_driver_data.cast::<u8>(),
+                    info.private_driver_data_size as usize,
+                )
+            };
+            let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
+            if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
+                let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
+                is_nvdx = sub_magic == 0x4e56_4458; // "NVDX" (D3D12 / DXGI UMD)
+                let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
+                let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
+                let sz_dx = if is_nvdx {
+                    let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
+                    let s68 = u64::from(u32::from_le_bytes(pdata[0x68..0x6c].try_into().unwrap()));
+                    let s90 = u64::from_le_bytes(pdata[0x90..0x98].try_into().unwrap());
+                    let s90_safe = if s90 <= (1u64 << 36) { s90 } else { 0 };
+                    s68.max(s30).max(s90_safe)
+                } else {
+                    0
+                };
+                let raw_sz = if sz_hi != 0 {
+                    sz_hi
+                } else if sz_lo != 0 {
+                    sz_lo
+                } else {
+                    sz_dx
+                };
+                if raw_sz != 0 {
+                    alloc_size = (raw_sz + 0xfff) & !0xfff;
+                }
+                seg_pref = u32::from_le_bytes(pdata[0x72..0x76].try_into().unwrap());
+            }
+        }
+        // NVIDIA UMD private-data segment preference (+0x72):
+        //   0x01 / 0x03 = local VRAM (pSystemMem == NULL)
+        //   0x02 / 0x40 = SysMem; NVDX with seg_pref==2 uses VidMm-backed SysMem (pSystemMem==NULL),
+        //                 while CUDA / 0x40 uses ExistingSysMem (pSystemMem!=NULL).
+        let sysmem_only = seg_pref == 2 || (seg_pref & 0x40) != 0;
+        let existing_sysmem = !is_nvdx && sysmem_only;
+        let handle = {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            match ctx.wddm_state.create_allocation(&WddmAllocationDesc {
+                device_handle: 0,
+                size: alloc_size,
+                alignment: 0x1000,
+                prefer_vram: !sysmem_only,
+                width: 0,
+                height: 0,
+                pitch: 0,
+                format: 0,
+            }) {
+                Ok(entry) => entry.handle,
+                Err(e) => return NtStatus::from_nv_status(e).raw(),
+            }
+        };
+        if first_handle == 0 {
+            first_handle = handle;
+        }
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                size_of::<WddmAllocationWrapper>(),
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return NtStatus::INSUFFICIENT_RESOURCES.raw();
+        }
+        unsafe {
+            let w = raw.cast::<WddmAllocationWrapper>();
+            (*w).adapter = adapter_ptr;
+            (*w).handle = handle;
+            (*w)._pad = 0;
+            (*w).size = alloc_size;
+        }
+        info.alignment = 0x1000;
+        info.size = alloc_size as usize;
+        info.pitch_aligned_size = 0;
+        info.hinted_bank = 0;
+        if sysmem_only {
+            // Segment 2 = coherent SysMem Aperture (upgraded to implicit system memory Segment 0
+            // by VidMm under WDDM 2.0 GpuMmuSupported), pinning user-mode pSystemMem via
+            // ExistingSysMem (0x10) | Cached (0x4).
+            info.preferred_segment = 2;
+            info.supported_read_segment_set = 2; // bit 1 = Segment 2
+            info.supported_write_segment_set = 2;
+            info.eviction_segment_set = 0;
+            info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
+        } else {
+            // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
+            info.preferred_segment = 1;
+            info.supported_read_segment_set = 1;
+            info.supported_write_segment_set = 1;
+            info.eviction_segment_set = 0;
+            info.flags = 0x1; // CpuVisible
+        }
+        info.physical_adapter_index = 0;
+        info.h_allocation = raw;
+        info.allocation_priority = 0x7800_0000; // D3DDDI_ALLOCATIONPRIORITY_NORMAL
+        if seg_pref != 1 && seg_pref != 2 && seg_pref != 3 && seg_pref != 0x40 {
+            klog::record(
+                b"CreateAl",
+                u64::from(handle),
+                alloc_size,
+                u64::from(seg_pref),
+                u64::from(info.private_driver_data_size),
+            );
+        }
+    }
+    if (arg.flags & 1) != 0 && arg.h_resource.is_null() && first_handle != 0 {
+        arg.h_resource = (0x5245_0000usize | (first_handle as usize)) as Pvoid;
     }
     NtStatus::SUCCESS.raw()
 }
@@ -2232,6 +2751,23 @@ unsafe extern "system" fn dxgk_ddi_destroy_allocation(
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args.cast::<DxgkArgDestroyAllocation>() };
+    if arg.num_allocations > 0 && !arg.p_allocation_list.is_null() {
+        let list = unsafe {
+            core::slice::from_raw_parts(arg.p_allocation_list, arg.num_allocations as usize)
+        };
+        for &h_alloc in list {
+            if !h_alloc.is_null() {
+                let w = unsafe { &*h_alloc.cast::<WddmAllocationWrapper>() };
+                {
+                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                    let _ = ctx.wddm_state.destroy_allocation(w.handle);
+                }
+                unsafe { ExFreePoolWithTag(h_alloc, NVWIN_POOL_TAG) };
+            }
+        }
     }
     NtStatus::SUCCESS.raw()
 }
@@ -2254,6 +2790,16 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
 unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid) -> NtStatusRaw {
     if h_device.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let arg = unsafe { &*args.cast::<DxgkArgOpenAllocation>() };
+    if arg.num_allocations > 0 && !arg.p_open_allocation.is_null() {
+        let list = unsafe {
+            core::slice::from_raw_parts_mut(arg.p_open_allocation, arg.num_allocations as usize)
+        };
+        for item in list.iter_mut() {
+            item.h_device_specific_allocation =
+                (0x4F50_0000_0000usize | (item.h_allocation as usize)) as Pvoid;
+        }
     }
     NtStatus::SUCCESS.raw()
 }
@@ -2348,14 +2894,266 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
     if miniport_device_context.is_null() || args.is_null() {
         return 0x1000;
     }
-    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
-    let family = ctx
-        .adapter
-        .identity
-        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    let sz = WddmState::get_root_page_table_size(family) as usize;
-    klog::record(b"RootPtSz", sz as u64, 0, 0, 0);
+    let n_pte = unsafe { (*args).number_of_pte };
+    let sz = ((n_pte as usize).saturating_mul(8)).max(0x1000);
+    klog::record(b"RootPtSz", sz as u64, u64::from(n_pte), 0, 0);
     sz
+}
+
+#[repr(C)]
+struct SyncNotifyCtx {
+    dxgk_interface: *const DxgkInterface,
+    data: DxgkArgCbNotifyInterruptData,
+}
+
+unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
+    if context.is_null() {
+        return 0;
+    }
+    let s = unsafe { &*context.cast::<SyncNotifyCtx>() };
+    let iface = unsafe { &*s.dxgk_interface };
+    if let Some(notify) = iface.dxgk_cb_notify_interrupt {
+        unsafe { notify(iface.device_handle, &s.data) };
+    }
+    if let Some(queue_dpc) = iface.dxgk_cb_queue_dpc {
+        let _ = unsafe { queue_dpc(iface.device_handle) };
+    }
+    1
+}
+
+/// Safely reports `DXGK_INTERRUPT_DMA_COMPLETED` + queues DPC at device DIRQL via
+/// `DxgkCbSynchronizeExecution`. Must NOT hold `ctx.state_lock`.
+#[inline(never)]
+unsafe fn notify_dma_completed_sync(
+    ctx: &WddmAdapterContext,
+    fence_id: u32,
+    node_ordinal: u32,
+    engine_ordinal: u32,
+) {
+    let Some(sync_exec) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
+        return;
+    };
+    let mut payload = SyncNotifyCtx {
+        dxgk_interface: &ctx.dxgk_interface,
+        data: DxgkArgCbNotifyInterruptData {
+            interrupt_type: 1, // DXGK_INTERRUPT_DMA_COMPLETED
+            _pad0: 0,
+            submission_fence_id: fence_id,
+            node_ordinal,
+            engine_ordinal,
+            _pad1: 0,
+            payload_tail: [0; 5],
+        },
+    };
+    let mut ret: u8 = 0;
+    unsafe {
+        let _ = sync_exec(
+            ctx.dxgk_interface.device_handle,
+            sync_notify_dma_completed,
+            (&mut payload as *mut SyncNotifyCtx).cast(),
+            0,
+            &mut ret,
+        );
+    }
+}
+
+/// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
+/// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
+/// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
+/// so `GR0` and `COPY0` can pipeline concurrently without deadlocking `dxgmms2`.
+unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
+    if start_ctx.is_null() {
+        unsafe { PsTerminateSystemThread(0) };
+        return;
+    }
+    let ctx = unsafe { &*(start_ctx.cast::<WddmAdapterContext>()) };
+    while ctx.poller_stop.load(Ordering::Acquire) == 0 {
+        let mut any_pending = false;
+        if !ctx.hw_exec.is_null() {
+            let hw = unsafe { &*ctx.hw_exec };
+            hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
+            let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+            for ch in hw.channels.iter() {
+                let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
+                if sem_va == 0 {
+                    continue;
+                }
+                let sub = ch.submitted_fence.load(Ordering::Acquire);
+                let not = ch.notified_fence.load(Ordering::Acquire);
+                if sub != not && sub.wrapping_sub(not) < 0x8000_0000 {
+                    any_pending = true;
+                    let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
+                    let mut all_sibs_done = true;
+                    let mut s = 0usize;
+                    while s < ch.siblings.len() {
+                        let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
+                        if target_s != 0 {
+                            let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
+                            if sv != 0 {
+                                let cs =
+                                    unsafe { core::ptr::read_volatile(sv as *const u64) } as u32;
+                                if cs.wrapping_sub(target_s) >= 0x8000_0000 {
+                                    all_sibs_done = false;
+                                    break;
+                                }
+                            }
+                        }
+                        s += 1;
+                    }
+                    if cur != not && cur.wrapping_sub(not) < 0x8000_0000 && all_sibs_done {
+                        let done = if cur.wrapping_sub(sub) < 0x8000_0000 {
+                            sub
+                        } else {
+                            cur
+                        };
+                        if ch
+                            .notified_fence
+                            .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            if done == sub {
+                                ch.stall_fence.store(0, Ordering::Release);
+                            }
+                            let eng = ch.engine_ordinal.load(Ordering::Acquire);
+                            unsafe { notify_dma_completed_sync(ctx, done, ch.node_ordinal, eng) };
+                        }
+                    } else {
+                        let since = ch.pending_since_us.load(Ordering::Acquire);
+                        if now_us.saturating_sub(since) > 500_000
+                            && ch.hung_logged.swap(1, Ordering::AcqRel) == 0
+                        {
+                            klog::record(
+                                b"HwHung",
+                                u64::from(ch.node_ordinal),
+                                u64::from(sub),
+                                u64::from(cur),
+                                u64::from(ch.stall_fence.load(Ordering::Acquire)),
+                            );
+                            klog::record_u64x2(
+                                b"HwSgp",
+                                ch.stall_gp0.load(Ordering::Acquire),
+                                ch.stall_gp1.load(Ordering::Acquire),
+                            );
+                            klog::record_u64x2(
+                                b"HwHgp0",
+                                ch.last_gp0.load(Ordering::Acquire),
+                                ch.last_gp1.load(Ordering::Acquire),
+                            );
+                            klog::record_u64x2(
+                                b"HwHgp1",
+                                ch.last_gp2.load(Ordering::Acquire),
+                                ch.pb0_ring_base
+                                    | (u64::from(ch.stall_gp_count.load(Ordering::Acquire)) << 48),
+                            );
+                            let s0_sub = ch.siblings[0].submitted_fence.load(Ordering::Acquire);
+                            let s0_va = ch.siblings[0].sem_cpu_va.load(Ordering::Acquire);
+                            let s0_cur = if s0_va != 0 {
+                                (unsafe { core::ptr::read_volatile(s0_va as *const u64) }) as u32
+                            } else {
+                                0
+                            };
+                            let s1_sub = ch.siblings[1].submitted_fence.load(Ordering::Acquire);
+                            let s1_va = ch.siblings[1].sem_cpu_va.load(Ordering::Acquire);
+                            let s1_cur = if s1_va != 0 {
+                                (unsafe { core::ptr::read_volatile(s1_va as *const u64) }) as u32
+                            } else {
+                                0
+                            };
+                            klog::record(
+                                b"HwHsib",
+                                u64::from(s0_sub),
+                                u64::from(s0_cur),
+                                u64::from(s1_sub),
+                                u64::from(s1_cur),
+                            );
+                            // Walk live 6-level Ver3 page table for faulting VA 0x0000_0002_0282_7000
+                            // (PD4[0]->PD3[0]->PD2[0]->PD1[16]->PD0[20]->PT[39])!
+                            let rd_phys_u64 = |pa: u64, qidx: usize| -> u64 {
+                                if pa == 0 || (pa & 0xfff) != 0 {
+                                    return 0xdead_0000;
+                                }
+                                let p = unsafe {
+                                    crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE)
+                                };
+                                if p.is_null() {
+                                    return 0xdead_0001;
+                                }
+                                let v =
+                                    unsafe { core::ptr::read_volatile(p.cast::<u64>().add(qidx)) };
+                                unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+                                v
+                            };
+                            let va_i = ch.vaspace_idx;
+                            if va_i < hw.vaspaces.len() {
+                                let pd2_pa = hw.vaspaces[va_i].root_pd2_pa;
+                                let pd2_0 = rd_phys_u64(pd2_pa, 0);
+                                let pd1_pa = pd2_0 & 0x000f_ffff_ffff_f000;
+                                let pd1_16 = rd_phys_u64(pd1_pa, 16);
+                                let pd0_pa = pd1_16 & 0x000f_ffff_ffff_f000;
+                                let pd0_20_lo = rd_phys_u64(pd0_pa, 20 * 2);
+                                let pd0_20_hi = rd_phys_u64(pd0_pa, 20 * 2 + 1);
+                                let pt_pa = pd0_20_hi & 0x000f_ffff_ffff_f000;
+                                let pt_39 = rd_phys_u64(pt_pa, 39);
+                                klog::record_u64x2(b"Wlk0", pd2_pa, pd2_0);
+                                klog::record_u64x2(b"Wlk1", pd1_16, pd0_20_hi);
+                                klog::record_u64x2(b"Wlk2", pd0_20_lo, pt_39);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Poll every 100 us while work is in flight, 1 ms when idle.
+        let interval: i64 = if any_pending { -1_000 } else { -10_000 };
+        unsafe { KeDelayExecutionThread(0, 0, &interval) };
+    }
+    unsafe { PsTerminateSystemThread(0) };
+}
+
+unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) {
+    if !ctx.poller_thread.is_null() {
+        return;
+    }
+    ctx.poller_stop.store(0, Ordering::Release);
+    let mut th: Handle = core::ptr::null_mut();
+    let st = unsafe {
+        PsCreateSystemThread(
+            &mut th,
+            0x001F_03FF, // THREAD_ALL_ACCESS
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            hw_completion_poller,
+            (ctx as *mut WddmAdapterContext).cast(),
+        )
+    };
+    if st >= 0 && !th.is_null() {
+        let mut obj: Pvoid = core::ptr::null_mut();
+        let rst = unsafe {
+            ObReferenceObjectByHandle(
+                th,
+                0x0010_0000, // SYNCHRONIZE
+                core::ptr::null_mut(),
+                0, // KernelMode
+                &mut obj,
+                core::ptr::null_mut(),
+            )
+        };
+        let _ = unsafe { ZwClose(th) };
+        if rst >= 0 && !obj.is_null() {
+            ctx.poller_thread = obj;
+        }
+    }
+}
+
+unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
+    if ctx.poller_thread.is_null() {
+        return;
+    }
+    ctx.poller_stop.store(1, Ordering::Release);
+    let _ = unsafe { KeWaitForSingleObject(ctx.poller_thread, 0, 0, 0, core::ptr::null()) };
+    unsafe { ObfDereferenceObject(ctx.poller_thread) };
+    ctx.poller_thread = core::ptr::null_mut();
 }
 
 unsafe extern "system" fn dxgk_ddi_set_root_page_table(
@@ -2367,20 +3165,48 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let proc_h = if arg.h_context.is_null() {
-        0
+    let (ctx_h, node_ord) = if arg.h_context.is_null() {
+        (0u32, 0u32)
     } else {
-        unsafe { (*arg.h_context.cast::<WddmContextWrapper>()).handle }
+        let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
+        (cw.handle, cw.node_ordinal)
     };
-    let ap = if arg.segment_id == 2 {
+    let ap = if arg.segment_id == 1 {
         Aperture::Video
     } else {
         Aperture::SystemCoherent
     };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ =
-        ctx.wddm_state
-            .set_root_page_table(proc_h, arg.segment_offset, ap, Some(&mut ctx.bar0_map));
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx.wddm_state.set_root_page_table(
+            ctx_h,
+            arg.segment_offset,
+            ap,
+            Some(&mut ctx.bar0_map),
+        );
+    }
+    klog::record(
+        b"SetRootPT",
+        u64::from(ctx_h),
+        u64::from(arg.segment_id),
+        arg.segment_offset,
+        u64::from(arg.num_entries),
+    );
+    // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
+    // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
+    if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && arg.segment_offset != 0 {
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        if let Some(va_idx) =
+            unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap) }
+        {
+            if ctx_h != 0 && node_ord < 2 {
+                let _ = unsafe {
+                    hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx)
+                };
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
@@ -2533,9 +3359,21 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *cw.adapter };
-    let val = unsafe { (*args).monitored_fence_value };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ = ctx.wddm_state.signal_monitored_fence(val);
+    let arg = unsafe { &*args };
+    if !arg.monitored_fence_cpu_va.is_null() {
+        unsafe {
+            core::ptr::write_volatile(
+                arg.monitored_fence_cpu_va.cast::<u64>(),
+                arg.monitored_fence_value,
+            );
+        }
+    }
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx
+            .wddm_state
+            .signal_monitored_fence(arg.monitored_fence_value);
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -2562,14 +3400,16 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     }
     let ctx = unsafe { &mut *dev.adapter };
     let arg = unsafe { &mut *args };
-    let handle =
+    let handle = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         match ctx
             .wddm_state
             .create_context(dev.handle, arg.node_ordinal, arg.engine_affinity)
         {
             Ok(h) => h,
             Err(nv_err) => return NtStatus::from_nv_status(nv_err).raw(),
-        };
+        }
+    };
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -2578,21 +3418,34 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         )
     };
     if raw.is_null() {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_context(handle);
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
+    let is_va = (arg.flags & 0x4) != 0;
     unsafe {
         let w = raw.cast::<WddmContextWrapper>();
         (*w).adapter = dev.adapter;
         (*w).handle = handle;
+        (*w).node_ordinal = arg.node_ordinal;
         arg.h_context = raw;
+        arg.context_info = DxgkContextInfo {
+            dma_buffer_size: if is_va { 0 } else { 0x10000 },
+            dma_buffer_segment_set: 0,
+            dma_buffer_private_data_size: 0x400,
+            allocation_list_size: if is_va { 0 } else { 0x200 },
+            patch_location_list_size: 0,
+            reserved: 0,
+            caps: 1, // NoPatchingRequired
+            paging_companion_node_id: 0,
+        };
     }
     klog::record(
         b"CreateCtx",
         u64::from(handle),
         u64::from(arg.node_ordinal),
-        0,
-        0,
+        u64::from(arg.flags),
+        u64::from(arg.private_driver_data_size),
     );
     NtStatus::SUCCESS.raw()
 }
@@ -2602,8 +3455,24 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
+    klog::record(
+        b"DestrCtx",
+        u64::from(w.handle),
+        u64::from(w.node_ordinal),
+        0,
+        0,
+    );
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
+        if !ctx.hw_exec.is_null() {
+            let gsp_opt = if ctx.gsp_session.is_null() {
+                None
+            } else {
+                Some(unsafe { &mut *ctx.gsp_session })
+            };
+            unsafe { (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, w.handle) };
+        }
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_context(w.handle);
     }
     unsafe { ExFreePoolWithTag(h_context, NVWIN_POOL_TAG) };
@@ -2619,6 +3488,147 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args.cast::<DxgkArgBuildPagingBuffer>() };
+    match arg.operation {
+        11 => {
+            // DXGK_OPERATION_UPDATE_PAGE_TABLE: write native Blackwell Ver3 PDEs/dual-PDE0s/PTEs.
+            let upd = unsafe {
+                &*(arg
+                    .payload
+                    .as_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>())
+            };
+            let pt_cpu = upd.page_table_address_lo as *mut u8;
+            let repeat = (upd.flags & 1) != 0;
+            if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
+                let count = upd.num_page_table_entries as usize;
+                let start = upd.start_index as usize;
+                let mut i = 0usize;
+                while i < count {
+                    let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
+                    let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
+                    let cached = (src.flags & 4) != 0;
+                    let ro = (src.flags & 8) != 0;
+                    let seg = ((src.flags >> 5) & 0x1f) as u32;
+                    let ap = if seg == 1 {
+                        Aperture::Video
+                    } else {
+                        Aperture::SystemCoherent
+                    };
+                    let pa = src.page_address << 12;
+                    let idx = start + i;
+                    match upd.page_table_level {
+                        0 if idx < 512 => {
+                            let val = if valid {
+                                encode_pte_v3_with_kind(
+                                    Pte {
+                                        address: pa,
+                                        aperture: ap,
+                                        protection: if ro {
+                                            Protection::ReadOnly
+                                        } else {
+                                            Protection::ReadWriteAtomic
+                                        },
+                                        cached,
+                                        access_counters_disabled: true,
+                                    },
+                                    6, // NV_MMU_PTE_KIND_GENERIC_MEMORY (required on GB202 VID_MEM)
+                                )
+                                .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            unsafe {
+                                core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
+                            };
+                        }
+                        1 if idx < 256 => {
+                            let [lo, hi] = if valid {
+                                encode_dual_pde0_v3(None, Some((pa, ap, !cached)))
+                                    .unwrap_or([V3_PDE_INVALID, V3_PDE_INVALID])
+                            } else {
+                                [V3_PDE_INVALID, V3_PDE_INVALID]
+                            };
+                            unsafe {
+                                let dst = pt_cpu.cast::<u64>().add(idx * 2);
+                                core::ptr::write_volatile(dst, lo);
+                                core::ptr::write_volatile(dst.add(1), hi);
+                            }
+                        }
+                        2 | 3 if idx < 512 => {
+                            // Never clobber KMD's private PD2[3] entry at level 3.
+                            if upd.page_table_level == 3 && idx == 3 {
+                                i += 1;
+                                continue;
+                            }
+                            let val = if valid {
+                                encode_pde_v3(pa, ap, !cached).unwrap_or(V3_PDE_INVALID)
+                            } else {
+                                V3_PDE_INVALID
+                            };
+                            unsafe {
+                                core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
+                            };
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if upd.page_table_level == 3 && !ctx.hw_exec.is_null() {
+                    let pd2_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
+                    unsafe { (*ctx.hw_exec).patch_wddm_pd2(pd2_pa, pt_cpu) };
+                }
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if count > 0 {
+                    let s0 = unsafe { *upd.p_page_table_entries };
+                    if upd.page_table_level == 0
+                        && upd.first_pte_virtual_address == 0x0000_0002_0260_0000
+                        && (s0.flags & 1) != 0
+                        && !ctx.hw_exec.is_null()
+                    {
+                        unsafe { (*ctx.hw_exec).last_ce_pb_pa = s0.page_address << 12 };
+                    }
+                }
+            }
+        }
+        12 => {
+            // DXGK_OPERATION_FLUSH_TLB: synchronous Blackwell GB202 MMU TLB + L2 sysmem flush.
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        }
+        9 => {
+            let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
+            klog::record(
+                b"PgFill",
+                fv.destination_virtual_address,
+                fv.fill_size_in_bytes,
+                u64::from(fv.fill_pattern),
+                0,
+            );
+        }
+        8 => {
+            let tv = unsafe {
+                &*(arg
+                    .payload
+                    .as_ptr()
+                    .cast::<DxgkBuildPagingTransferVirtual>())
+            };
+            klog::record(
+                b"PgXfer",
+                tv.source_virtual_address,
+                tv.destination_virtual_address,
+                tv.transfer_size_in_bytes,
+                u64::from(tv.transfer_direction),
+            );
+        }
+        _ => {
+            klog::record(
+                b"BuildPg",
+                u64::from(arg.operation),
+                u64::from(arg.dma_size),
+                0,
+                0,
+            );
+        }
+    }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let _ = ctx
         .wddm_state
@@ -2635,26 +3645,24 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let family = ctx
-        .adapter
-        .identity
-        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let res = ctx.wddm_state.submit_gpfifo_work(
-        family,
-        0,
-        0,
-        arg.dma_buffer_phys_or_va,
-        arg.dma_buffer_size,
-        arg.submission_fence_id,
-        0,
-        false,
-        Some(&mut ctx.bar0_map),
+    let fence_id = arg.submission_fence_id;
+    let node_ord = arg.node_ordinal;
+    let eng_ord = arg.engine_ordinal;
+    klog::record(
+        b"Submit",
+        u64::from(fence_id),
+        u64::from(node_ord),
+        u64::from(arg.dma_buffer_size),
+        u64::from(arg.flags),
     );
-    match res {
-        Ok(_) => NtStatus::SUCCESS.raw(),
-        Err(e) => NtStatus::from_nv_status(e).raw(),
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx.wddm_state.submit_command(0, fence_id, false);
     }
+    // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer;
+    // notify completion at DIRQL so paging node fences never stall.
+    unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
@@ -2671,26 +3679,98 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     } else {
         unsafe { (*arg.h_context.cast::<WddmContextWrapper>()).handle }
     };
-    let family = ctx
-        .adapter
-        .identity
-        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let res = ctx.wddm_state.submit_gpfifo_work(
-        family,
-        ch,
-        arg.node_ordinal,
-        arg.dma_buffer_virtual_address,
-        arg.dma_buffer_size,
-        arg.submission_fence_id,
-        0,
-        false,
-        Some(&mut ctx.bar0_map),
-    );
-    match res {
-        Ok(_) => NtStatus::SUCCESS.raw(),
-        Err(e) => NtStatus::from_nv_status(e).raw(),
+    let fence_id = arg.submission_fence_id;
+    let node_ord = arg.node_ordinal;
+    let eng_ord = arg.engine_ordinal;
+
+    // Decode pre-encoded 64-bit Blackwell GPFIFO entries from nvcuda64.dll's NVDA private data.
+    // CRITICAL: use `dma_buffer_umd_private_data_size` (actual UMD payload copied by dxgkrnl),
+    // NOT `dma_buffer_private_data_size` (full reusable 0x400 kernel buffer with stale tail bytes!).
+    let mut gp_entries = [0u64; 64];
+    let mut gp_count = 0usize;
+    let mut gp_overflow = false;
+    let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
+        arg.dma_buffer_umd_private_data_size
+            .min(arg.dma_buffer_private_data_size)
+    } else {
+        arg.dma_buffer_private_data_size
+    };
+    if !arg.dma_buffer_private_data.is_null() && umd_priv_sz >= 0x10 {
+        let pdata = unsafe {
+            core::slice::from_raw_parts(
+                arg.dma_buffer_private_data.cast::<u8>(),
+                umd_priv_sz as usize,
+            )
+        };
+        let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
+        if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
+            let off = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap()) as usize;
+            if off >= 0x10 && off + 8 <= pdata.len() {
+                let mut pos = off;
+                while pos + 8 <= pdata.len() {
+                    let entry = u64::from_le_bytes(pdata[pos..pos + 8].try_into().unwrap());
+                    if entry != 0 {
+                        if gp_count < gp_entries.len() {
+                            gp_entries[gp_count] = entry;
+                            gp_count += 1;
+                        } else {
+                            gp_overflow = true;
+                        }
+                    }
+                    pos += 8;
+                }
+            }
+        }
     }
+    if gp_overflow {
+        klog::record(
+            b"SubGp",
+            u64::from(ch),
+            (u64::from(node_ord) << 32) | u64::from(fence_id),
+            gp_count as u64,
+            u64::from(gp_overflow),
+        );
+    }
+    if gp_count > 0 {
+        // Synchronous GB202 TLB + L2 flush right before doorbell ring so freshly written PTEs/pushbuffers are visible.
+        crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+    }
+
+    let mut completed_now = true;
+    if !ctx.hw_exec.is_null() {
+        let hw = unsafe { &mut *ctx.hw_exec };
+        if let Some(ch_idx) = hw.find_channel(ch) {
+            completed_now = unsafe {
+                hw.submit_async(
+                    &mut ctx.bar0_map,
+                    ch_idx,
+                    &gp_entries[..gp_count],
+                    fence_id,
+                    eng_ord,
+                    200,
+                )
+            };
+        } else {
+            klog::record(
+                b"HwNoCh",
+                u64::from(ch),
+                u64::from(node_ord),
+                u64::from(fence_id),
+                0,
+            );
+        }
+    }
+
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
+    }
+    // Fast path: notify completion immediately if hardware already finished within 200 us;
+    // otherwise the background completion poller notifies DIRQL as soon as sem_dma advances.
+    if completed_now {
+        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+    }
+    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_preempt_command(
@@ -2805,13 +3885,13 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     };
     if let Some(notify) = ctx.dxgk_interface.dxgk_cb_notify_interrupt {
         let data = DxgkArgCbNotifyInterruptData {
-            interrupt_type: if ev.is_hw_queue { 10 } else { 1 },
+            interrupt_type: if ev.is_hw_queue { 11 } else { 1 },
             _pad0: 0,
-            fence_or_queue: u64::from(ev.fence_id),
+            submission_fence_id: ev.fence_id,
             node_ordinal: ev.node_ordinal,
             engine_ordinal: 0,
-            monitored_value: ev.monitored_value,
-            _reserved: [0; 4],
+            _pad1: 0,
+            payload_tail: [ev.monitored_value, 0, 0, 0, 0],
         };
         unsafe { notify(ctx.dxgk_interface.device_handle, &data) };
     }

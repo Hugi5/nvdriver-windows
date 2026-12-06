@@ -59,8 +59,15 @@ impl DmaAllocation {
             return None;
         }
         let va = raw as *mut u8;
-        // Volatile zero-fill avoids implicit SIMD/CRT memset emission in kernel mode.
-        let mut i = 0usize;
+        // Volatile u64 zero-fill avoids implicit SIMD/CRT memset emission in kernel mode.
+        let words = size / 8;
+        let wp = va.cast::<u64>();
+        let mut w = 0usize;
+        while w < words {
+            unsafe { ptr::write_volatile(wp.add(w), 0) };
+            w += 1;
+        }
+        let mut i = words * 8;
         while i < size {
             unsafe { ptr::write_volatile(va.add(i), 0) };
             i += 1;

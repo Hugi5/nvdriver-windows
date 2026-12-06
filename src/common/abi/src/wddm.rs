@@ -11,6 +11,8 @@ use crate::{check, Wire, WireError};
 /// REA-verified `DXGKDDI_INTERFACE_VERSION_*` constants accepted by `displib!DxgkInitialize`.
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_4: u32 = 0x9006;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_5: u32 = 0xA00B;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_6: u32 = 0xB004;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_7: u32 = 0xB004;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM3_0: u32 = 0xE003;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM3_1: u32 = 0xF003;
@@ -257,6 +259,8 @@ pub mod esc_id {
     pub const KMD_NVML_GET_TELEMETRY: u32 = 0x0100_0177;
     /// NVML KMD utilization snapshot (`0x50` bytes, `nvml.dll` `0x18016cf56`).
     pub const KMD_NVML_GET_UTILIZATION: u32 = 0x0100_017b;
+    /// Common context channel / GP-FIFO info query (`0x7d` bytes, `nvdxgdmal64.dll` `0x18000acdf`).
+    pub const COMMON_QUERY_CONTEXT_CHANNEL: u32 = 0x0200_0002;
     /// Common DRS / profile setting query (`0xac` bytes, `"NVDX"`, `nvoglv64.dll`).
     pub const COMMON_DRS_QUERY: u32 = 0x0200_000c;
     /// Common query event state (`0x0200_001e`, `nvcuda64.dll`).

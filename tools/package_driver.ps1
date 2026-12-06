@@ -12,6 +12,7 @@
 param(
     [string]$OutDir = "",
     [switch]$Sign,
+    [switch]$StageHostUmdData,
     [string]$CertSubject = "CN=nvdriver-windows Test Signing"
 )
 
@@ -34,6 +35,37 @@ if (-not (Test-Path $InfPath)) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item -Force $SysPath (Join-Path $OutDir "nvdriver_wddm.sys")
 Copy-Item -Force $InfPath (Join-Path $OutDir "nvdriver_wddm.inf")
+
+if ($StageHostUmdData) {
+    $hostCubins = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvcubins.bin" -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty FullName
+    if ($hostCubins) {
+        $hostUmdDir = Split-Path -Parent $hostCubins
+        Copy-Item -Force $hostCubins (Join-Path $OutDir "nvcubins.bin")
+        $stagedInf = Join-Path $OutDir "nvdriver_wddm.inf"
+        $txt = Get-Content $stagedInf -Raw
+        $txt = $txt -replace "nvdriver_wddm\.sys = 1", "nvdriver_wddm.sys = 1`r`nnvcubins.bin = 1"
+        $txt = $txt -replace "(?m)^nvdriver_wddm\.sys\r?$", "nvdriver_wddm.sys`r`nnvcubins.bin"
+        $nvldumdx = Join-Path $hostUmdDir "nvldumdx.dll"
+        $nvd3d12scx = Join-Path $hostUmdDir "nvd3d12scx.dll"
+        $nvoglv64 = Join-Path $hostUmdDir "nvoglv64.dll"
+        if (Test-Path $nvldumdx) {
+            $txt = $txt -replace '"nvwgf2umx\.dll","nvwgf2umx\.dll","nvwgf2umx\.dll","nvwgf2umx\.dll"', "`"$nvldumdx`",`"$nvldumdx`",`"$nvldumdx`",`"$nvldumdx`""
+            $txt = $txt -replace '"nvwgf2umx","nvwgf2umx","nvwgf2umx","nvwgf2umx"', "`"$nvldumdx`",`"$nvldumdx`",`"$nvldumdx`",`"$nvldumdx`""
+        }
+        if (Test-Path $nvoglv64) {
+            $txt = $txt -replace '"nvoglv64\.dll"', "`"$nvoglv64`""
+        }
+        if (Test-Path $nvd3d12scx) {
+            $txt = $txt -replace '(HKR,, OpenGLVersion,.*)', "`$1`r`nHKR,, UserModeDriverCompiler,            0x00000000, `"$nvd3d12scx`""
+        }
+        [System.IO.File]::WriteAllText($stagedInf, $txt)
+        Write-Host "Staged host UMD companion data & DriverStore loader paths from $hostUmdDir (gitignored target/package only)"
+    }
+} else {
+    $stale = Join-Path $OutDir "nvcubins.bin"
+    if (Test-Path $stale) { Remove-Item -Force $stale }
+}
 
 Write-Host "Staged clean-room package in $OutDir"
 Get-FileHash (Join-Path $OutDir "nvdriver_wddm.sys") -Algorithm SHA256 | Format-List

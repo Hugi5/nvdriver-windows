@@ -8,6 +8,7 @@ pub mod dma;
 pub mod dxgk;
 pub mod firmware;
 pub mod gsp_session;
+pub mod hw_exec;
 mod intrinsics;
 pub mod klog;
 pub mod nt;

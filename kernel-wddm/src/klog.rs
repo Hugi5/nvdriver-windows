@@ -13,13 +13,15 @@ pub const IOCTL_NV_ADMIN_CLEAR_KLOG: u32 = 0x08DE_00F4;
 const KLOG_CAP: usize = 16384;
 
 struct KlogBuf {
-    len: usize,
+    head: usize,
+    total: usize,
     data: [u8; KLOG_CAP],
 }
 
 static KLOG_LOCK: SpinLock = SpinLock::uninit();
 static mut KLOG: KlogBuf = KlogBuf {
-    len: 0,
+    head: 0,
+    total: 0,
     data: [0; KLOG_CAP],
 };
 
@@ -33,16 +35,16 @@ pub unsafe fn init() {
 pub fn clear() {
     let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
     unsafe {
-        KLOG.len = 0;
+        KLOG.head = 0;
+        KLOG.total = 0;
     }
 }
 
 fn push_bytes_locked(buf: &mut KlogBuf, s: &[u8]) {
-    let avail = KLOG_CAP.saturating_sub(buf.len);
-    let n = s.len().min(avail);
-    if n > 0 {
-        buf.data[buf.len..buf.len + n].copy_from_slice(&s[..n]);
-        buf.len += n;
+    for &b in s {
+        buf.data[buf.head] = b;
+        buf.head = (buf.head + 1) % KLOG_CAP;
+        buf.total = buf.total.saturating_add(1);
     }
 }
 
@@ -89,13 +91,41 @@ pub fn record_u64x2(tag: &[u8], x: u64, y: u64) {
     push_bytes_locked(buf, b"\n");
 }
 
-/// Copies the current kernel log into `out`, returning bytes written.
+/// Appends a tagged printable ASCII string line: `<tag> <text>\n`.
+#[inline(never)]
+pub fn record_str(tag: &[u8], text: &[u8]) {
+    let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(KLOG) };
+    push_bytes_locked(buf, tag);
+    push_bytes_locked(buf, b" ");
+    let mut len = 0usize;
+    while len < text.len() && len < 160 && text[len] != 0 {
+        len += 1;
+    }
+    push_bytes_locked(buf, &text[..len]);
+    push_bytes_locked(buf, b"\n");
+}
+
+/// Copies the most recent kernel log bytes (oldest-to-newest) into `out`, returning bytes written.
 #[inline(never)]
 pub fn read_into(out: &mut [u8]) -> usize {
     let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
     let buf = unsafe { &*core::ptr::addr_of!(KLOG) };
-    let n = buf.len.min(out.len());
-    out[..n].copy_from_slice(&buf.data[..n]);
+    let used = buf.total.min(KLOG_CAP);
+    let n = used.min(out.len());
+    if n == 0 {
+        return 0;
+    }
+    let start = if buf.total <= KLOG_CAP {
+        used - n
+    } else {
+        (buf.head + KLOG_CAP - n) % KLOG_CAP
+    };
+    let first = (KLOG_CAP - start).min(n);
+    out[..first].copy_from_slice(&buf.data[start..start + first]);
+    if first < n {
+        out[first..n].copy_from_slice(&buf.data[..n - first]);
+    }
     n
 }
 
@@ -183,7 +213,7 @@ pub unsafe fn flush_to_file() {
     let (ptr, len) = {
         let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
         let buf = unsafe { &*core::ptr::addr_of!(KLOG) };
-        (buf.data.as_ptr(), buf.len)
+        (buf.data.as_ptr(), buf.total.min(KLOG_CAP))
     };
     if len > 0 {
         let offset: i64 = 0;
