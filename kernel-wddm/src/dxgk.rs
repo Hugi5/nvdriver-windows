@@ -2693,7 +2693,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         let mut is_nvdx = false;
         if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x120 {
             let pdata = unsafe {
-                core::slice::from_raw_parts(
+                core::slice::from_raw_parts_mut(
                     info.p_private_driver_data.cast::<u8>(),
                     info.private_driver_data_size as usize,
                 )
@@ -2721,6 +2721,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 };
                 if raw_sz != 0 {
                     alloc_size = (raw_sz + 0xfff) & !0xfff;
+                }
+                if is_nvdx && sz_lo == 0 {
+                    pdata[0xce..0xd6].copy_from_slice(&alloc_size.to_le_bytes());
                 }
                 seg_pref = u32::from_le_bytes(pdata[0x72..0x76].try_into().unwrap());
             }
@@ -2871,21 +2874,24 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
                 let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
                 let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
                 if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE && sub_magic == 0x4e56_4458 {
+                    let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
                     let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
-                    if sz_lo == 0 {
-                        let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
-                        let s30 =
-                            u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
-                        let s112 =
-                            u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
-                        let raw = if sz_hi != 0 { sz_hi } else { s30.max(s112) };
-                        let aligned = if raw != 0 {
-                            (raw + 0xfff) & !0xfff
-                        } else {
-                            0x1000
-                        };
-                        pdata[0xce..0xd6].copy_from_slice(&aligned.to_le_bytes());
-                    }
+                    let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
+                    let s112 =
+                        u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
+                    let raw = if sz_hi != 0 {
+                        sz_hi
+                    } else if sz_lo != 0 {
+                        sz_lo
+                    } else {
+                        s30.max(s112)
+                    };
+                    let aligned = if raw != 0 {
+                        (raw + 0xfff) & !0xfff
+                    } else {
+                        0x1000
+                    };
+                    pdata[0xce..0xd6].copy_from_slice(&aligned.to_le_bytes());
                 }
             }
         }

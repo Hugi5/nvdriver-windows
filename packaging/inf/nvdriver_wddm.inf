@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/06/2026,0.5.7.65
+DriverVer   = 12/06/2026,0.5.7.69
 CatalogFile = nvdriver_wddm.cat
 PnpLockdown = 1
 
@@ -62,9 +62,9 @@ HKR,, HardwareInformation.AdapterString, 0x00000000, %AdapterDesc%
 HKR,, HardwareInformation.ChipType,      0x00000000, %ChipDesc%
 HKR,, HardwareInformation.DacType,       0x00000000, "Integrated RAMDAC"
 HKR,, FeatureTestControl,                0x00010001, 0x00000000
-HKR,, InstalledDisplayDrivers,           0x00010000, "nvwgf2umx","nvwgf2umx","nvwgf2umx","nvwgf2umx"
-HKR,, UserModeDriverName,                0x00010000, "nvwgf2umx.dll","nvwgf2umx.dll","nvwgf2umx.dll","nvwgf2umx.dll"
-HKR,, OpenGLDriverName,                  0x00010000, "nvoglv64.dll"
+HKR,, InstalledDisplayDrivers,           0x00010002, "nvwgf2umx","nvwgf2umx","nvwgf2umx","nvwgf2umx"
+HKR,, UserModeDriverName,                0x00010002, "nvwgf2umx.dll","nvwgf2umx.dll","nvwgf2umx.dll","nvwgf2umx.dll"
+HKR,, OpenGLDriverName,                  0x00010002, "nvoglv64.dll"
 HKR,, OpenGLVersion,                     0x00010001, 0x00001000
 
 [NvDriver_WDDM_Install.HW]
