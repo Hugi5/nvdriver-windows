@@ -255,6 +255,8 @@ pub struct HwExecManager {
     pub channels: [HwChannel; MAX_HW_CHANNELS],
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
+    /// Off-stack scratch buffer for D3D12 GPU-resident GPFIFO entries.
+    pub d3d_gp_scratch: [u64; 256],
 }
 
 #[inline(never)]
@@ -1172,6 +1174,44 @@ impl HwExecManager {
         if !gsp.ready {
             return None;
         }
+        // Reclaim any unreferenced HwVaSpace slots (e.g. transient DWM contexts) so the table never exhausts.
+        let client_r = gsp.static_info.internal_client;
+        let device_r = gsp.static_info.internal_device;
+        for v in 0..MAX_HW_VASPACES {
+            if !self.vaspaces[v].in_use || self.vaspaces[v].root_pd2_pa == root_pd2_pa {
+                continue;
+            }
+            let mut has_ch = false;
+            for c in 0..MAX_HW_CHANNELS {
+                if self.channels[c].in_use && self.channels[c].vaspace_idx == v {
+                    has_ch = true;
+                    break;
+                }
+            }
+            if !has_ch {
+                if self.vaspaces[v].gsp_vaspace_handle != 0 {
+                    let _ = gsp.forward_rm_free_live(
+                        bar0,
+                        client_r,
+                        device_r,
+                        self.vaspaces[v].gsp_vaspace_handle,
+                    );
+                    self.vaspaces[v].gsp_vaspace_handle = 0;
+                }
+                self.vaspaces[v].pd4_dma.take();
+                self.vaspaces[v].pd3_dma.take();
+                self.vaspaces[v].kmd_pd1_dma.take();
+                self.vaspaces[v].kmd_pd0_dma.take();
+                self.vaspaces[v].kmd_pt_dma.take();
+                for pt in &mut self.vaspaces[v].kmd_gr_pts {
+                    pt.take();
+                }
+                self.vaspaces[v].global_gr_vas = [0; GR_GLOBAL_COUNT];
+                self.vaspaces[v].next_gr_va = KMD_GR_VA_BASE;
+                self.vaspaces[v].root_pd2_pa = 0;
+                self.vaspaces[v].in_use = false;
+            }
+        }
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
         // Always refresh PD3[0] -> WDDM's root PD2
         if let Some(ref mut pd3) = self.vaspaces[idx].pd3_dma {
@@ -1306,7 +1346,7 @@ impl HwExecManager {
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
-        let engine_type = if node_ordinal == 1 {
+        let engine_type = if node_ordinal == 1 || node_ordinal == 2 {
             ENGINE_COPY0
         } else {
             ENGINE_GR0
@@ -1390,7 +1430,7 @@ impl HwExecManager {
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
-        if node_ordinal == 0 {
+        if node_ordinal == 0 || node_ordinal == 3 {
             let h_cmp = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x10]);
             self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // version = 2
@@ -1859,10 +1899,35 @@ impl HwExecManager {
         engine_ordinal: u32,
         fast_spin_us: u64,
     ) -> bool {
+        unsafe {
+            self.submit_async_ex(
+                bar0,
+                ch_idx,
+                entries,
+                fence_id,
+                engine_ordinal,
+                fast_spin_us,
+                true,
+            )
+        }
+    }
+
+    #[inline(never)]
+    pub unsafe fn submit_async_ex(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        entries: &[u64],
+        fence_id: u32,
+        engine_ordinal: u32,
+        fast_spin_us: u64,
+        allow_subctx: bool,
+    ) -> bool {
         // Group GR0 entries by their 4 MiB subcontext pushbuffer ring (relative to subctx 0 ring base)
         // so wrapped/split multi-segment entries stay ordered on their own subcontext channel while
         // distinct subcontext rings (PB0..PB7) execute concurrently on sibling TSG channels.
-        let use_subctx = self.channels[ch_idx].node_ordinal == 0
+        let use_subctx = allow_subctx
+            && self.channels[ch_idx].node_ordinal == 0
             && self.channels[ch_idx].num_siblings > 0
             && !entries.is_empty();
         if use_subctx && self.channels[ch_idx].pb0_ring_base == 0 {
@@ -2059,7 +2124,7 @@ impl HwExecManager {
     #[inline(never)]
     pub unsafe fn destroy_channel(
         &mut self,
-        gsp: Option<&mut GspRuntimeSession>,
+        mut gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
         context_handle: u32,
     ) {
@@ -2080,7 +2145,7 @@ impl HwExecManager {
                 {
                     sleep_100us();
                 }
-                if let Some(g) = gsp {
+                if let Some(g) = gsp.as_deref_mut() {
                     if g.ready {
                         g.drain_events_to_klog(bar0);
                         let client = g.static_info.internal_client;
@@ -2111,7 +2176,10 @@ impl HwExecManager {
                             );
                         }
                         // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
-                        if self.channels[i].node_ordinal == 0 && self.channels[i].chan_handle != 0 {
+                        if (self.channels[i].node_ordinal == 0
+                            || self.channels[i].node_ordinal == 3)
+                            && self.channels[i].chan_handle != 0
+                        {
                             zero_slice(&mut self.rpc_buf[..0x14]);
                             self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
                             self.rpc_buf[0x04..0x08].copy_from_slice(&client.to_le_bytes());
@@ -2230,12 +2298,220 @@ impl HwExecManager {
                     sib.fence_pb_dma.take();
                     sib.sem_dma.take();
                 }
+                let va_idx = self.channels[i].vaspace_idx;
                 self.channels[i].in_use = false;
                 self.channels[i].ready = false;
                 self.channels[i].context_handle = 0;
+                if va_idx < MAX_HW_VASPACES && self.vaspaces[va_idx].in_use {
+                    let mut still_used = false;
+                    for c in 0..MAX_HW_CHANNELS {
+                        if self.channels[c].in_use && self.channels[c].vaspace_idx == va_idx {
+                            still_used = true;
+                            break;
+                        }
+                    }
+                    if !still_used {
+                        if let Some(g) = gsp.as_deref_mut() {
+                            if g.ready && self.vaspaces[va_idx].gsp_vaspace_handle != 0 {
+                                let _ = g.forward_rm_free_live(
+                                    bar0,
+                                    g.static_info.internal_client,
+                                    g.static_info.internal_device,
+                                    self.vaspaces[va_idx].gsp_vaspace_handle,
+                                );
+                            }
+                        }
+                        self.vaspaces[va_idx].gsp_vaspace_handle = 0;
+                        self.vaspaces[va_idx].pd4_dma.take();
+                        self.vaspaces[va_idx].pd3_dma.take();
+                        self.vaspaces[va_idx].kmd_pd1_dma.take();
+                        self.vaspaces[va_idx].kmd_pd0_dma.take();
+                        self.vaspaces[va_idx].kmd_pt_dma.take();
+                        for pt in &mut self.vaspaces[va_idx].kmd_gr_pts {
+                            pt.take();
+                        }
+                        self.vaspaces[va_idx].global_gr_vas = [0; GR_GLOBAL_COUNT];
+                        self.vaspaces[va_idx].next_gr_va = KMD_GR_VA_BASE;
+                        self.vaspaces[va_idx].root_pd2_pa = 0;
+                        self.vaspaces[va_idx].in_use = false;
+                    }
+                }
                 break;
             }
         }
+    }
+
+    #[inline(never)]
+    pub unsafe fn read_phys_u64(pa: u64, qidx: usize) -> u64 {
+        if pa == 0 || (pa & 0xfff) != 0 {
+            return 0;
+        }
+        let p = unsafe { crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE) };
+        if p.is_null() {
+            return 0;
+        }
+        let v = unsafe { ptr::read_volatile(p.cast::<u64>().add(qidx)) };
+        unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+        v
+    }
+
+    #[inline(never)]
+    pub unsafe fn walk_va_to_pa(
+        &self,
+        ch_idx: usize,
+        va: u64,
+        bar1_pa: u64,
+        bar1_size: u64,
+    ) -> Option<(u64, u64)> {
+        let va_i = self.channels[ch_idx].vaspace_idx;
+        if va_i >= self.vaspaces.len() || !self.vaspaces[va_i].in_use {
+            return None;
+        }
+        let host_pa = |pa: u64, ap: u64| -> Option<u64> {
+            match ap {
+                2 | 3 => Some(pa),
+                1 if bar1_pa != 0 && pa < bar1_size => Some(bar1_pa + pa),
+                _ => None,
+            }
+        };
+        let pd2_pa = self.vaspaces[va_i].root_pd2_pa;
+        if pd2_pa == 0 {
+            return None;
+        }
+        let pd2_idx = ((va >> 38) & 0x1ff) as usize;
+        let e2 = unsafe { Self::read_phys_u64(pd2_pa, pd2_idx) };
+        let ap2 = (e2 >> 1) & 3;
+        let pd1_pa = host_pa(e2 & 0x000f_ffff_ffff_f000, ap2)?;
+
+        let pd1_idx = ((va >> 29) & 0x1ff) as usize;
+        let e1 = unsafe { Self::read_phys_u64(pd1_pa, pd1_idx) };
+        let ap1 = (e1 >> 1) & 3;
+        let pd0_pa = host_pa(e1 & 0x000f_ffff_ffff_f000, ap1)?;
+
+        let pd0_idx = ((va >> 21) & 0xff) as usize;
+        let lo = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2) };
+        let hi = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2 + 1) };
+        if (lo & 1) != 0 {
+            let ap = (lo >> 1) & 3;
+            let pa = (lo & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff);
+            return Some((pa, ap));
+        }
+        let hi_ap = (hi >> 1) & 3;
+        if hi_ap != 0 {
+            if let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap) {
+                let pte_idx = ((va >> 12) & 0x1ff) as usize;
+                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+                if (pte & 1) != 0 {
+                    let ap = (pte >> 1) & 3;
+                    let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
+                    return Some((pa, ap));
+                }
+            }
+        }
+        let lo_ap = (lo >> 1) & 3;
+        if lo_ap != 0 {
+            if let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap) {
+                let pte_idx = ((va >> 16) & 0x1f) as usize;
+                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+                if (pte & 1) != 0 {
+                    let ap = (pte >> 1) & 3;
+                    let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
+                    return Some((pa, ap));
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads up to 256 pre-encoded 64-bit Blackwell GPFIFO entries from GPU VA `gp_va`
+    /// into `self.d3d_gp_scratch`. Must be called at PASSIVE_LEVEL.
+    #[inline(never)]
+    pub unsafe fn read_d3d_gpfifo(
+        &mut self,
+        ch_idx: usize,
+        gp_va: u64,
+        count: u32,
+        bar1_pa: u64,
+        bar1_size: u64,
+    ) -> usize {
+        if gp_va == 0 || count == 0 {
+            return 0;
+        }
+        let max_n = (count as usize).min(self.d3d_gp_scratch.len());
+        let mut out_n = 0usize;
+        let mut cur_va_page = u64::MAX;
+        let mut cur_map: *mut u8 = ptr::null_mut();
+
+        let mut i = 0usize;
+        while i < max_n {
+            let va = gp_va.wrapping_add((i as u64) * 8);
+            let va_page = va & !0xfffu64;
+            if va_page != cur_va_page {
+                if !cur_map.is_null() {
+                    unsafe { crate::nt::MmUnmapIoSpace(cur_map.cast(), 0x1000) };
+                    cur_map = ptr::null_mut();
+                }
+                cur_va_page = va_page;
+                if let Some((pa, ap)) =
+                    unsafe { self.walk_va_to_pa(ch_idx, va_page, bar1_pa, bar1_size) }
+                {
+                    let hpa = match ap {
+                        2 | 3 => pa & !0xfffu64,
+                        0 | 1 if bar1_pa != 0 && pa < bar1_size => (bar1_pa + pa) & !0xfffu64,
+                        _ => 0,
+                    };
+                    if hpa != 0 {
+                        cur_map = unsafe {
+                            crate::nt::MmMapIoSpaceEx(hpa, 0x1000, crate::nt::PAGE_READWRITE)
+                                .cast::<u8>()
+                        };
+                    }
+                }
+            }
+            if !cur_map.is_null() {
+                let qidx = ((va & 0xfff) as usize) / 8;
+                let entry = unsafe { ptr::read_volatile(cur_map.cast::<u64>().add(qidx)) };
+                if entry != 0 {
+                    self.d3d_gp_scratch[out_n] = entry;
+                    out_n += 1;
+                }
+            }
+            i += 1;
+        }
+        if !cur_map.is_null() {
+            unsafe { crate::nt::MmUnmapIoSpace(cur_map.cast(), 0x1000) };
+        }
+        out_n
+    }
+
+    /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.
+    /// Must be called at PASSIVE_LEVEL.
+    #[inline(never)]
+    pub unsafe fn submit_d3d_async(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        gp_va: u64,
+        gp_count: u32,
+        fence_id: u32,
+        engine_ordinal: u32,
+        bar1_pa: u64,
+        bar1_size: u64,
+    ) -> bool {
+        let n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
+        if n > 0 {
+            flush_tlb_gb202(bar0);
+        }
+        let in_flight = self.channels[ch_idx]
+            .submitted_fence
+            .load(Ordering::Acquire)
+            > self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
+        if n == 0 && !in_flight {
+            return true;
+        }
+        let ptr = self.d3d_gp_scratch.as_ptr();
+        let entries = unsafe { core::slice::from_raw_parts(ptr, n) };
+        unsafe { self.submit_async_ex(bar0, ch_idx, entries, fence_id, engine_ordinal, 200, false) }
     }
 
     /// Tears down all live channels & VASpaces and frees the `HwExecManager` pool block.

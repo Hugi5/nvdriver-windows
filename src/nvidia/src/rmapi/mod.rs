@@ -633,11 +633,13 @@ impl RmServer {
                 Ok(())
             }
             esc_id::KMD_GET_REGISTRY_DWORD => {
-                if payload.len() < 12 {
-                    return Err(NvStatus::INVALID_ARGUMENT);
+                // `0x0100_0077` (0x3c B, NVDX) maps the GPU USERMODE PTIMER MMIO page into
+                // user-mode VA at `buf+0x34..0x3c` (`payload[4..12]`). Returning NOT_SUPPORTED
+                // cleanly triggers `nvwgf2umx`'s NULL-safe fallback instead of dereferencing
+                // an invalid pointer at `+0x400`/`+0x410` during `ExecuteCommandLists`.
+                if payload.len() >= 12 {
+                    payload[4..12].fill(0);
                 }
-                payload[4..8].copy_from_slice(&1u32.to_le_bytes());
-                payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
                 Ok(())
             }
             esc_id::KMD_QUERY_REBAR_STATE | esc_id::KMD_QUERY_WDDM_CAPS => {
@@ -917,6 +919,21 @@ impl RmServer {
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
         match hdr.escape_id {
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
+            esc_id::KMD_GET_REGISTRY_DWORD => {
+                if payload.len() < 12 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                if hdr.client_signature == 0x4E56_4458 {
+                    // `nvwgf2umx` ("NVDX") uses `0x0100_0077` to map USERMODE PTIMER MMIO
+                    // at `buf+0x34..0x3c` (`payload[4..12]`); returning NULL triggers its clean
+                    // fallback in `ExecuteCommandLists`.
+                    payload[4..12].fill(0);
+                } else {
+                    // `nvcuda64` ("NV**") expects non-zero status/value at `payload[4..8]`.
+                    payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
+                }
+            }
             esc_id::KMD_QUERY_REGISTRY
             | esc_id::KMD_GET_DRIVER_VERSION
             | esc_id::KMD_GET_PCI_LOCATION
@@ -924,7 +941,6 @@ impl RmServer {
             | esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE
             | esc_id::KMD_QUERY_CAPS_69
             | esc_id::KMD_QUERY_GL_FEATURE
-            | esc_id::KMD_GET_REGISTRY_DWORD
             | esc_id::KMD_QUERY_REBAR_STATE
             | esc_id::KMD_D3D_SET_CTX_PROP
             | esc_id::KMD_D3D_QUERY_152
@@ -1230,7 +1246,7 @@ pub fn fill_umdriver_private(
         // `+0x77ff`: node_count (2: node 0 = 3D/Compute `1 -> 0x1000`, node 1 = Copy `0x0b -> 0x2000`)
         // `+0x7327 + i * 0x28`: +0x00 engine_type, +0x08 hw_queue_supported (0 = WDDM 2.0 virtual context)
         if out.len() >= 0x7803 {
-            out[0x77ff..0x7803].copy_from_slice(&2u32.to_le_bytes());
+            out[0x77ff..0x7803].copy_from_slice(&4u32.to_le_bytes());
             // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000)
             out[0x7327..0x732b].copy_from_slice(&1u32.to_le_bytes());
             out[0x732f..0x7333].copy_from_slice(&0u32.to_le_bytes());
@@ -1239,6 +1255,14 @@ pub fn fill_umdriver_private(
             out[0x734f..0x7353].copy_from_slice(&0x0bu32.to_le_bytes());
             out[0x7357..0x735b].copy_from_slice(&0u32.to_le_bytes());
             out[0x735b..0x735f].copy_from_slice(&0u32.to_le_bytes());
+            // Node 2: Paging / Copy Engine CE1 (engine_type = 0x0c)
+            out[0x7377..0x737b].copy_from_slice(&0x0cu32.to_le_bytes());
+            out[0x737f..0x7383].copy_from_slice(&0u32.to_le_bytes());
+            out[0x7383..0x7387].copy_from_slice(&0u32.to_le_bytes());
+            // Node 3: Async Compute / D3D12 Compute Queue (engine_type = 0x17)
+            out[0x739f..0x73a3].copy_from_slice(&0x17u32.to_le_bytes());
+            out[0x73a7..0x73ab].copy_from_slice(&0u32.to_le_bytes());
+            out[0x73ab..0x73af].copy_from_slice(&0u32.to_le_bytes());
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
@@ -1285,7 +1309,7 @@ pub fn fill_umdriver_private(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
-            _ => (0x0a03, 0x9003),
+            _ => (0x0a04, 0x9003),
         };
         let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
@@ -1402,8 +1426,9 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
         0 => (1, b"3D"),
         1 => (5, b"Copy"),
         2 => (5, b"Paging"),
-        3 => (2, b"VideoDecode"),
-        4 => (3, b"VideoEncode"),
+        3 => (7, b"Compute"),
+        4 => (2, b"VideoDecode"),
+        5 => (3, b"VideoEncode"),
         _ => (7, b"Compute"),
     };
     out[0..4].copy_from_slice(&eng_type.to_le_bytes());
@@ -1447,8 +1472,8 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 3 (node 0 = 3D, node 1 = Copy, node 2 = Paging)
-    out[0x04C..0x050].copy_from_slice(&3u32.to_le_bytes());
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 4 (node 0 = 3D, node 1 = Copy, node 2 = Paging, node 3 = Compute)
+    out[0x04C..0x050].copy_from_slice(&4u32.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
     out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
     if out.len() >= 0x218 {
@@ -2734,7 +2759,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            3
+            4
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
@@ -2760,7 +2785,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
-        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 2); // Copy
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
     }
 
     #[test]
