@@ -11,6 +11,27 @@ use crate::admin::{
 use core::sync::atomic::{AtomicU32, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
+
+struct GspLockGuard<'a> {
+    lock: &'a AtomicU32,
+}
+impl<'a> GspLockGuard<'a> {
+    #[inline(never)]
+    fn acquire(lock: &'a AtomicU32) -> Self {
+        while lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            unsafe { crate::nt::KeStallExecutionProcessor(5) };
+        }
+        Self { lock }
+    }
+}
+impl Drop for GspLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.store(0, Ordering::Release);
+    }
+}
 use crate::gsp_session::GspRuntimeSession;
 use crate::hw_exec::HwExecManager;
 use crate::klog;
@@ -193,6 +214,8 @@ pub struct WddmAdapterContext {
     pub hw_exec: *mut HwExecManager,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
+    pub gsp_lock: AtomicU32,
+    pub last_completed_fence: [AtomicU32; 8],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
@@ -2450,7 +2473,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         let scratch = unsafe {
                             core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
                         };
-                        let _guard = unsafe { ctx_mut.state_lock.lock_raise_to_dpc() };
+                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
                         if !ctx_mut.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx_mut.gsp_session };
                             if let Some(t) = unsafe {
@@ -2459,7 +2482,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 temp_deci_c = t;
                             }
                         }
-                        drop(_guard);
+                        drop(_gsp_guard);
                         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
                     }
                 }
@@ -2929,6 +2952,9 @@ unsafe fn notify_dma_completed_sync(
     node_ordinal: u32,
     engine_ordinal: u32,
 ) {
+    if (node_ordinal as usize) < ctx.last_completed_fence.len() {
+        ctx.last_completed_fence[node_ordinal as usize].fetch_max(fence_id, Ordering::Release);
+    }
     let Some(sync_exec) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
         return;
     };
@@ -3194,6 +3220,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && arg.segment_offset != 0 {
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
         if let Some(va_idx) =
@@ -3479,6 +3506,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
         if !ctx.hw_exec.is_null() {
+            let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
             let gsp_opt = if ctx.gsp_session.is_null() {
                 None
             } else {
@@ -3719,7 +3747,60 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
         if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
             let off = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap()) as usize;
-            if off >= 0x10 && off + 8 <= pdata.len() {
+            if off == 0x354 || off == 0x180 {
+                // D3D12 nvwgf2umx.dll NVDA private data: GPFIFO entries occupy [off..off + count*8],
+                // followed by per-entry metadata up to pdata.len() that must NOT be submitted as GPFIFO.
+                let used_cnt = if off == 0x354 && pdata.len() >= 0x1c {
+                    u32::from_le_bytes(pdata[0x18..0x1c].try_into().unwrap()) as usize
+                } else if off == 0x180 && pdata.len() >= 0x18 {
+                    u32::from_le_bytes(pdata[0x14..0x18].try_into().unwrap()) as usize
+                } else {
+                    0
+                };
+                let max_slots = pdata.len().saturating_sub(off) / 64;
+                let slots = if used_cnt > 0 {
+                    used_cnt.min(max_slots.max(used_cnt))
+                } else {
+                    max_slots
+                };
+                let end = off.saturating_add(slots.saturating_mul(8)).min(pdata.len());
+                let mut pos = off;
+                while pos + 8 <= end {
+                    let entry = u64::from_le_bytes(pdata[pos..pos + 8].try_into().unwrap());
+                    let va = entry & 0x0000_00ff_ffff_fffc;
+                    let len_dw = (entry >> 42) & 0x1f_ffff;
+                    if entry != 0 && va != 0 && len_dw != 0 {
+                        if gp_count < gp_entries.len() {
+                            gp_entries[gp_count] = entry;
+                            gp_count += 1;
+                        } else {
+                            gp_overflow = true;
+                        }
+                    }
+                    pos += 8;
+                }
+                let h10 = if pdata.len() >= 0x18 {
+                    u64::from_le_bytes(pdata[0x10..0x18].try_into().unwrap())
+                } else {
+                    0
+                };
+                let h18 = if pdata.len() >= 0x20 {
+                    u64::from_le_bytes(pdata[0x18..0x20].try_into().unwrap())
+                } else {
+                    0
+                };
+                klog::record(
+                    b"SubD3D",
+                    u64::from(ch),
+                    (u64::from(node_ord) << 32) | u64::from(fence_id),
+                    ((used_cnt as u64) << 32) | u64::from(umd_priv_sz),
+                    ((gp_count as u64) << 32) | u64::from(arg.dma_buffer_size),
+                );
+                klog::record(b"SubD3G", gp_entries[0], gp_entries[1], h10, h18);
+                // Safe bring-up: inspect D3D12 GPFIFO entries first before ringing GPU with them.
+                gp_count = 0;
+            } else if off == 0x30 && off + 8 <= pdata.len() {
+                // CUDA nvcuda64.dll NVDA private data: raw 64-bit GPFIFO entries at [0x30..].
                 let mut pos = off;
                 while pos + 8 <= pdata.len() {
                     let entry = u64::from_le_bytes(pdata[pos..pos + 8].try_into().unwrap());
@@ -3733,6 +3814,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     }
                     pos += 8;
                 }
+            } else {
+                // Unknown/D3D11/DWM NVDA layout: log and complete cleanly without slamming
+                // non-GPFIFO metadata into the GB202 host engine.
+                klog::record(
+                    b"SubOth",
+                    u64::from(ch),
+                    (u64::from(node_ord) << 32) | u64::from(fence_id),
+                    off as u64,
+                    u64::from(umd_priv_sz),
+                );
             }
         }
     }
@@ -3754,16 +3845,20 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &mut *ctx.hw_exec };
         if let Some(ch_idx) = hw.find_channel(ch) {
-            completed_now = unsafe {
-                hw.submit_async(
-                    &mut ctx.bar0_map,
-                    ch_idx,
-                    &gp_entries[..gp_count],
-                    fence_id,
-                    eng_ord,
-                    200,
-                )
-            };
+            let in_flight = hw.channels[ch_idx].submitted_fence.load(Ordering::Acquire)
+                > hw.channels[ch_idx].notified_fence.load(Ordering::Acquire);
+            if gp_count > 0 || in_flight {
+                completed_now = unsafe {
+                    hw.submit_async(
+                        &mut ctx.bar0_map,
+                        ch_idx,
+                        &gp_entries[..gp_count],
+                        fence_id,
+                        eng_ord,
+                        200,
+                    )
+                };
+            }
         } else {
             klog::record(
                 b"HwNoCh",
@@ -3787,6 +3882,42 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     NtStatus::SUCCESS.raw()
 }
 
+#[inline(never)]
+unsafe fn notify_dma_preempted_sync(
+    ctx: &WddmAdapterContext,
+    preemption_fence_id: u32,
+    node_ordinal: u32,
+    engine_ordinal: u32,
+    last_completed_fence_id: u32,
+) {
+    let Some(sync_exec) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
+        return;
+    };
+    let mut payload = SyncNotifyCtx {
+        dxgk_interface: &ctx.dxgk_interface,
+        data: DxgkArgCbNotifyInterruptData {
+            interrupt_type: 2, // DXGK_INTERRUPT_DMA_PREEMPTED
+            _pad0: 0,
+            // WDK DmaPreempted layout: +0x08 PreemptionFenceId, +0x0C LastCompletedFenceId,
+            // +0x10 NodeOrdinal, +0x14 EngineOrdinal.
+            submission_fence_id: preemption_fence_id,
+            node_ordinal: last_completed_fence_id,
+            engine_ordinal: node_ordinal,
+            _pad1: engine_ordinal,
+            payload_tail: [0; 5],
+        },
+    };
+    let mut ret: u8 = 0;
+    unsafe {
+        let _ = sync_exec(
+            ctx.dxgk_interface.device_handle,
+            sync_notify_dma_completed,
+            (&mut payload as *mut SyncNotifyCtx).cast(),
+            0,
+            &mut ret,
+        );
+    }
+}
 unsafe extern "system" fn dxgk_ddi_preempt_command(
     miniport_device_context: Pvoid,
     args: *const DxgkArgPreemptCommand,
@@ -3795,8 +3926,28 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let fence = unsafe { (*args).preemption_fence_id };
-    NtStatus::from_nv_status(ctx.wddm_state.preempt_command(fence)).raw()
+    let arg = unsafe { &*args };
+    let fence = arg.preemption_fence_id;
+    let node_ord = arg.node_ordinal;
+    let eng_ord = arg.engine_ordinal;
+    klog::record(
+        b"Preempt",
+        u64::from(fence),
+        u64::from(node_ord),
+        u64::from(eng_ord),
+        u64::from(arg.flags),
+    );
+    let last_done = if (node_ord as usize) < ctx.last_completed_fence.len() {
+        ctx.last_completed_fence[node_ord as usize].load(Ordering::Acquire)
+    } else {
+        0
+    };
+    let st = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.preempt_command(fence)
+    };
+    unsafe { notify_dma_preempted_sync(ctx, fence, node_ord, eng_ord, last_done) };
+    NtStatus::from_nv_status(st).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_control_interrupt(
@@ -3859,6 +4010,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
         (0, 0)
     };
     let res = if !ctx.gsp_session.is_null() {
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let gsp = unsafe { &mut *ctx.gsp_session };
         unsafe {
             gsp.dispatch_escape(
@@ -3942,6 +4094,23 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    klog::record(b"TdrRst", 0, 0, 0, 0);
+    if !ctx.hw_exec.is_null() {
+        let hw = unsafe { &*ctx.hw_exec };
+        for ch in hw.channels.iter() {
+            let sub = ch.submitted_fence.load(Ordering::Acquire);
+            let done = ch.notified_fence.load(Ordering::Acquire);
+            if sub > done {
+                let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
+                if sem_va != 0 {
+                    unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
+                }
+                ch.notified_fence.store(sub, Ordering::Release);
+                let eng = ch.engine_ordinal.load(Ordering::Acquire);
+                unsafe { notify_dma_completed_sync(ctx, sub, ch.node_ordinal, eng) };
+            }
+        }
+    }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
 }

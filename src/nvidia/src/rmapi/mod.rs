@@ -1297,9 +1297,13 @@ pub fn fill_umdriver_private(
         out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
         out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
+        // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
+        let total_lanes = sm_count.saturating_mul(128);
+        out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
         out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
         out[0x1893..0x1897].copy_from_slice(&shader_isa_id.to_le_bytes());
-        out[0x189f..0x18a3].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        // +0x189f bit 31 is CacheCoherent (read by nvwgf2umx+0x5f6734); must be 0 for discrete non-UMA GPUs.
+        out[0x189f..0x18a3].copy_from_slice(&0u32.to_le_bytes());
         out[0xcc9c..0xcca0].copy_from_slice(&1u32.to_le_bytes());
         out[0xcca4..0xcca8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
