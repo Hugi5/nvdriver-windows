@@ -1047,7 +1047,7 @@ pub struct DriverInitializationData {
     /// `+0x3f0` (slot 126): `DxgkDdiExchangePreStartInfo`
     pub dxgk_ddi_exchange_pre_start_info:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x3f8..+0x478`: Remaining WDDM 2.2–2.4 slots (17 slots)
+    /// `+0x3f8..+0x478`: Remaining WDDM 2.2??????????????????2.4 slots (17 slots)
     pub _reserved_3f8_480: [Pvoid; 17],
     /// `+0x480` (slot 144): `DxgkDdiSignalMonitoredFence` (WDK `dispmprt.h`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
@@ -1055,12 +1055,12 @@ pub struct DriverInitializationData {
     /// `+0x488` (slot 145): `DxgkDdiPresentToHwQueue` (WDK `dispmprt.h`)
     pub dxgk_ddi_present_to_hw_queue:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x490..+0x4c0`: WDDM 2.5–2.6 slots (7 slots)
+    /// `+0x490..+0x4c0`: WDDM 2.5??????????????????2.6 slots (7 slots)
     pub _reserved_490_4c8: [Pvoid; 7],
     /// `+0x4c8` (slot 153): `DxgkDdiControlInterrupt3`
     pub dxgk_ddi_control_interrupt3:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgControlInterrupt3) -> NtStatusRaw>,
-    /// `+0x4d0..+0x608`: Remaining WDDM 2.9–3.3 DDI slots (39 slots)
+    /// `+0x4d0..+0x608`: Remaining WDDM 2.9??????????????????3.3 DDI slots (39 slots)
     pub _reserved_4d0_608: [Pvoid; 39],
 }
 
@@ -2643,10 +2643,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
                 let sz_dx = if is_nvdx {
                     let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
-                    let s68 = u64::from(u32::from_le_bytes(pdata[0x68..0x6c].try_into().unwrap()));
-                    let s90 = u64::from_le_bytes(pdata[0x90..0x98].try_into().unwrap());
-                    let s90_safe = if s90 <= (1u64 << 36) { s90 } else { 0 };
-                    s68.max(s30).max(s90_safe)
+                    let s112 =
+                        u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
+                    s30.max(s112)
                 } else {
                     0
                 };
@@ -3429,10 +3428,25 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).handle = handle;
         (*w).node_ordinal = arg.node_ordinal;
         arg.h_context = raw;
+        if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
+            let pdata = core::slice::from_raw_parts_mut(
+                arg.private_driver_data.cast::<u8>(),
+                arg.private_driver_data_size as usize,
+            );
+            let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
+            let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
+            if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE && sub_magic == 0x4e56_4458 {
+                pdata[0x0d70..0x0d74].copy_from_slice(&handle.to_le_bytes());
+                pdata[0x0d74..0x0d78].copy_from_slice(&1u32.to_le_bytes());
+                pdata[0x0d80..0x0d84].copy_from_slice(&1u32.to_le_bytes());
+                pdata[0x0dac..0x0db0].copy_from_slice(&0x10000u32.to_le_bytes());
+                pdata[0x0db0..0x0db4].copy_from_slice(&0x4000u32.to_le_bytes());
+            }
+        }
         arg.context_info = DxgkContextInfo {
             dma_buffer_size: if is_va { 0 } else { 0x10000 },
             dma_buffer_segment_set: 0,
-            dma_buffer_private_data_size: 0x400,
+            dma_buffer_private_data_size: 0x4000,
             allocation_list_size: if is_va { 0 } else { 0x200 },
             patch_location_list_size: 0,
             reserved: 0,

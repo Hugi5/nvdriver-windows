@@ -209,6 +209,12 @@ pub mod esc_id {
     pub const KMD_GET_REGISTRY_DWORD: u32 = 0x0100_0077;
     /// KMD Resizable BAR state query (`0x34` bytes, `nvapi64_impl.dll` `0x180041e98`).
     pub const KMD_QUERY_REBAR_STATE: u32 = 0x0100_0080;
+    /// KMD D3D12 context/channel property escape (0x3c bytes, nvwgf2umx+0x1ed277).
+    pub const KMD_D3D_SET_CTX_PROP: u32 = 0x0100_0090;
+    /// KMD D3D12 adapter feature query escape (0x3e bytes, nvwgf2umx).
+    pub const KMD_D3D_QUERY_152: u32 = 0x0100_0152;
+    /// KMD D3D12 process feature query escape (0x268 bytes, nvwgf2umx+0x271180).
+    pub const KMD_D3D_QUERY_06B: u32 = 0x0100_006b;
     /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
     pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
     /// CUDA KMD unified virtual address (UVA) range query (`0x45` bytes, `nvcuda64.dll` `0x1804c5b75`).
@@ -1068,11 +1074,11 @@ impl Wire for RmControlInlineHeader {
 /// High-byte escape namespace categories observed across 57 opcodes in `621.47` `nvcuda64.dll`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeCategory {
-    /// `0x0100_xxxx` — KMD / WDDM adapter & allocation escapes (37 opcodes in `nvcuda64.dll`).
+    /// `0x0100_xxxx` ?????????????????? KMD / WDDM adapter & allocation escapes (37 opcodes in `nvcuda64.dll`).
     Kmd,
-    /// `0x0200_xxxx` — Common shared escapes (2 opcodes in `nvcuda64.dll`).
+    /// `0x0200_xxxx` ?????????????????? Common shared escapes (2 opcodes in `nvcuda64.dll`).
     Common,
-    /// `0x0500_xxxx` — RM API escapes (18 opcodes in `nvcuda64.dll`).
+    /// `0x0500_xxxx` ?????????????????? RM API escapes (18 opcodes in `nvcuda64.dll`).
     Rm,
     /// Unrecognized category.
     Unknown(u8),

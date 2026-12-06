@@ -838,6 +838,14 @@ impl RmServer {
                 payload[0..4].copy_from_slice(&1u32.to_le_bytes());
                 Ok(())
             }
+            esc_id::KMD_D3D_SET_CTX_PROP
+            | esc_id::KMD_D3D_QUERY_152
+            | esc_id::KMD_D3D_QUERY_06B => {
+                if payload.len() < 0x0c {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                Ok(())
+            }
             esc_id::KMD_CUDA_SET_CTX_PARAM => {
                 if payload.len() < 4 {
                     return Err(NvStatus::INVALID_ARGUMENT);
@@ -852,6 +860,13 @@ impl RmServer {
                 }
                 payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
                 payload[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+                // Command/DMA buffer size in bytes at +0x6c (payload[0x3c..0x40]), checked >= 0x100 by nvwgf2umx.
+                if payload.len() >= 0x40 {
+                    payload[0x3c..0x40].copy_from_slice(&0x10000u32.to_le_bytes());
+                }
+                if payload.len() >= 0x44 {
+                    payload[0x40..0x44].copy_from_slice(&0x4000u32.to_le_bytes());
+                }
                 Ok(())
             }
             esc_id::COMMON_DRS_QUERY => {
@@ -911,6 +926,9 @@ impl RmServer {
             | esc_id::KMD_QUERY_GL_FEATURE
             | esc_id::KMD_GET_REGISTRY_DWORD
             | esc_id::KMD_QUERY_REBAR_STATE
+            | esc_id::KMD_D3D_SET_CTX_PROP
+            | esc_id::KMD_D3D_QUERY_152
+            | esc_id::KMD_D3D_QUERY_06B
             | esc_id::KMD_QUERY_NVENC_CAPS
             | esc_id::KMD_CUDA_QUERY_UVA_RANGE
             | esc_id::KMD_QUERY_WDDM_CAPS
@@ -1202,6 +1220,8 @@ pub fn fill_umdriver_private(
         out[UMDRIVERPRIVATE_OFF_BOARD_ID_B..UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4]
             .copy_from_slice(&gpu_id.to_le_bytes());
         if out.len() >= 0x3e8c {
+            // Subdevice / GPU count at +0x3df8 checked by nvwgf2umx (+0x21b4fb, +0x22e484).
+            out[0x3df8..0x3dfc].copy_from_slice(&1u32.to_le_bytes());
             out[0x3e84..0x3e88].copy_from_slice(&pci_bus.to_le_bytes());
             out[0x3e88..0x3e8c].copy_from_slice(&0u32.to_le_bytes());
         }
@@ -1258,6 +1278,27 @@ pub fn fill_umdriver_private(
         // - `+0xcc9c != 0`: TiledResourcesTier 3/4 (required for FL 12_0 / 12_1 / 12_2)
         // - `+0xcca4 != 0`, `+0xccb4 != 0`: D3D12 adapter enable
         // - `+0xccf4 != 0`: ResourceHeapTier 2
+        // Internal shader/SM architecture IDs read by nvwgf2umx.dll during D3D12 device init:
+        // - +0x024f: SM architecture version (e.g. 0x0809=Ada, 0x0900=Hopper, 0x0A03=Blackwell)
+        // - +0x1893: shader binary ISA arch (e.g. 0x7000=Volta, 0x9000=Ada, 0x9001=Hopper, 0x9003=Blackwell)
+        let (sm_arch_id, shader_isa_id): (u32, u32) = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
+            _ => (0x0a03, 0x9003),
+        };
+        let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
+            _ => (170, 48),
+        };
+        out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
+        out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
+        out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
+        out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
+        out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
+        out[0x1893..0x1897].copy_from_slice(&shader_isa_id.to_le_bytes());
         out[0x189f..0x18a3].copy_from_slice(&0x8000_0000u32.to_le_bytes());
         out[0xcc9c..0xcca0].copy_from_slice(&1u32.to_le_bytes());
         out[0xcca4..0xcca8].copy_from_slice(&1u32.to_le_bytes());
