@@ -1644,6 +1644,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
+    for f in &LAST_NOTIFIED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
+    for f in &ctx.last_completed_fence {
+        f.store(0, Ordering::Release);
+    }
+    ctx.d3d_q_head.store(0, Ordering::Release);
+    ctx.d3d_q_tail.store(0, Ordering::Release);
+    ctx.gsp_lock.store(0, Ordering::Release);
 
     // Query translated PCI BAR resources via `DXGKRNL_INTERFACE::DxgkCbGetDeviceInformation` (`+0x18`).
     let mut dev_info = DxgkDeviceInfo {
@@ -1969,6 +1978,14 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { stop_hw_completion_poller(ctx) };
+    for f in &LAST_NOTIFIED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
+    for f in &ctx.last_completed_fence {
+        f.store(0, Ordering::Release);
+    }
+    ctx.d3d_q_head.store(0, Ordering::Release);
+    ctx.d3d_q_tail.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let gsp_opt = if ctx.gsp_session.is_null() {
             None
