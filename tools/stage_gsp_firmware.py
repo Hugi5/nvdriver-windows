@@ -270,13 +270,16 @@ def locate_driver_store(override: Optional[str]) -> Path:
             raise FileNotFoundError(f"DriverStore path not found: {p}")
         return p
     dirs = sorted(
-        d
-        for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_*")
-        if os.path.isdir(d)
+        (
+            Path(d)
+            for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv*.inf_amd64_*")
+            if (Path(d) / "nvlddmkm.sys").is_file() and (Path(d) / "gsp_ga10x.bin").is_file()
+        ),
+        key=lambda path: path.stat().st_mtime,
     )
     if not dirs:
-        raise FileNotFoundError("No NVIDIA nv_dispi.inf_amd64_* package found in Windows DriverStore")
-    return Path(dirs[-1])
+        raise FileNotFoundError("No NVIDIA DriverStore package (nv*.inf_amd64_* with nvlddmkm.sys) found")
+    return dirs[-1]
 
 
 def main() -> int:
