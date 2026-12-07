@@ -37,3 +37,9 @@ EXPORTS
     ZwQueryInformationFile
     ZwReadFile
     ZwWriteFile
+KeSetEvent
+IoAllocateIrp
+IoFreeIrp
+PsTerminateSystemThread
+PsCreateSystemThread
+ObReferenceObjectByHandle
