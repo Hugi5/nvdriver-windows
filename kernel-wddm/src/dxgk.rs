@@ -12,17 +12,24 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
-struct GspLockGuard<'a> {
+pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
 }
 impl<'a> GspLockGuard<'a> {
     #[inline(never)]
-    fn acquire(lock: &'a AtomicU32) -> Self {
+    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        let mut spins = 0u32;
         while lock
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            unsafe { crate::nt::KeStallExecutionProcessor(5) };
+            spins = spins.wrapping_add(1);
+            if (spins & 0x3f) == 0 {
+                let interval: i64 = -1_000; // 100 us yield at PASSIVE_LEVEL
+                unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            } else {
+                unsafe { crate::nt::KeStallExecutionProcessor(5) };
+            }
         }
         Self { lock }
     }
@@ -2201,7 +2208,7 @@ unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
 }
 
@@ -4226,7 +4233,6 @@ unsafe extern "system" fn dxgk_ddi_escape(
         (0, 0)
     };
     let res = if !ctx.gsp_session.is_null() {
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let gsp = unsafe { &mut *ctx.gsp_session };
         unsafe {
             gsp.dispatch_escape(
