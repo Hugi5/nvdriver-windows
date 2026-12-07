@@ -1204,6 +1204,8 @@ pub fn fill_umdriver_private(
         .copy_from_slice(&arch_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_ARCH_ID + 4..UMDRIVERPRIVATE_OFF_ARCH_ID + 8]
         .copy_from_slice(&impl_id.to_le_bytes());
+    out[UMDRIVERPRIVATE_OFF_ARCH_ID + 8..UMDRIVERPRIVATE_OFF_ARCH_ID + 12]
+        .copy_from_slice(&rev_id.to_le_bytes());
 
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         let pci_bus = (gpu_id >> 8) & 0xff;
@@ -1309,7 +1311,7 @@ pub fn fill_umdriver_private(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
-            _ => (0x0a04, 0x9003),
+            _ => (0x0a04, 0x9004),
         };
         let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
