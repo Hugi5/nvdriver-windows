@@ -3,36 +3,42 @@ EXPORTS
     DbgPrintEx
     ExAllocatePool2
     ExFreePoolWithTag
+    IoAllocateIrp
     IoBuildDeviceIoControlRequest
     IoBuildSynchronousFsdRequest
-    IoGetAttachedDeviceReference
-    IoGetDeviceProperty
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
+    IoFreeIrp
+    IoGetAttachedDeviceReference
     IoGetCurrentProcess
     IoGetDeviceObjectPointer
+    IoGetDeviceProperty
+    IoOpenDeviceRegistryKey
+    IoOpenDriverRegistryKey
     IofCallDriver
     IofCompleteRequest
+    KeAcquireInStackQueuedSpinLock
     KeAcquireSpinLockAtDpcLevel
     KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
+    KeClearEvent
     KeDelayExecutionThread
     KeGetCurrentIrql
-    KeInitializeMutex
-    KeReleaseMutex
     KeInitializeEvent
+    KeInitializeMutex
     KeInitializeSpinLock
+    KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime
+    KeReadStateEvent
+    KeReleaseInStackQueuedSpinLock
+    KeReleaseMutex
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
-    KeWaitForSingleObject
+    KeSetEvent
     KeWaitForMultipleObjects
-    KeReadStateEvent
-    PsCreateSystemThread
-    PsTerminateSystemThread
-    PsGetCurrentThread
+    KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
     MmFreeContiguousMemory
@@ -41,20 +47,23 @@ EXPORTS
     MmMapIoSpace
     MmMapIoSpaceEx
     MmMapLockedPagesSpecifyCache
-    RtlCmDecodeMemIoResource
     MmUnmapIoSpace
     MmUnmapLockedPages
+    ObReferenceObjectByHandle
     ObfDereferenceObject
-    RtlInitUnicodeString
-    IoOpenDeviceRegistryKey
-    IoOpenDriverRegistryKey
+    PsCreateSystemThread
+    PsGetCurrentProcessId
+    PsGetCurrentThread
+    PsTerminateSystemThread
+    RtlCmDecodeMemIoResource
     RtlGetVersion
-    ZwOpenKey
-    ZwQueryKey
-    ZwEnumerateValueKey
-    ZwQueryValueKey
+    RtlInitUnicodeString
     ZwClose
     ZwCreateFile
+    ZwEnumerateValueKey
+    ZwOpenKey
     ZwQueryInformationFile
+    ZwQueryKey
+    ZwQueryValueKey
     ZwReadFile
     ZwWriteFile
