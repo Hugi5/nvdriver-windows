@@ -74,3 +74,9 @@ Following [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver), `nvdriver
 | **Brand-Based NVENC Session & Telemetry Throttling** | No `bIsGeForce`/`bIsQuadro`/`bIsTesla` feature stripping, no consumer NVENC session cap, and full encoder telemetry. |
 | **Workstation / Perf-Mode Brand Downgrades** | Enforce only genuine physical silicon limits, never artificial SKU masks. |
 | **Opt-in Memory / Clock Tuning (e.g., GV100 HBM2)** | Keep safe stock clocks by default, with explicit opt-in controls and automatic rollback/restore where verified on silicon. |
+
+## Waves 21-27 (2026-12-07 — `v20.0.16.2147`)
+- Full 4-driver REA parity inventory (`docs/REA_4DRIVER_PARITY_MATRIX.md`) across `582.78`, `582.99`, `621.14`, `621.47`.
+- Live RTX 5090 silicon parity verified for Vulkan 1.4, OpenGL 4.6, D3D12 3D Graphics, D3D11 Compute + 3D Graphics, CUDA 13.5 (`llama.cpp` + `strata`), Windows ML / DirectML, and `nvidia-smi -q` (0 `ERR!`).
+- Blackwell video engine classes (`NVDEC`/`NVENC`/`OFA`/`NVJPG`) advertised with `NVENC_SESSIONS_UNLIMITED = 0xFFFF`, `P2P_CAPS_UNLOCKED_MASK`, and unprivileged profiling preserved.
+- Ported applicable last-7-days Linux `nvdriver` PRs (#791, #795, #796, #772, #820) with unit test coverage.

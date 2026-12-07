@@ -4,6 +4,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 0a. Latest Status (2026-12-07 - Waves 21-27 Full-Stack Vulkan 1.4, OpenGL 4.6, D3D12 3D, D3D11 Compute+3D, NVML, CUDA/WinML/strata & Linux PR Parity COMPLETE `[H]`)
+
+- **Current Driver Build:** `nvdriver_wddm.sys` **`v20.0.16.2147`** (`oem223.inf`, `6/6` validation gates PASS, `largest_stack = 616`, `simd_instructions = 0`, `47/47` unit tests PASS).
+- **Live RTX 5090 Verified Workloads:**
+  - **Vulkan 1.4 & OpenGL 4.6:** `vkEnumeratePhysicalDevices` (`1` RTX 5090), `vkCreateDevice`, `vkCmdFillBuffer` DMA readback, offscreen RenderPass clear + readback, and OpenGL `4.6.0 NVIDIA 621.01` FBO + GLSL 460 triangle draw.
+  - **Direct3D 12 3D & Direct3D 11:** D3D12 VS/PS/CBV/RTV/Copy/Readback (`bg=[64,127,191,255]`, `tri=[255,127,64,255]`), D3D11 `FL 11_1` Compute (`cs_5_0`: `7,10,13,16`) + 3D Graphics (`bg=[64,127,191,255]`, `tri=[255,127,64,255]`).
+  - **NVML / `nvidia-smi`:** Pointer-safe `0x2080_1002` `CLK_GET_INFO` marshaling, `BUS_NUMBER` patching, `nvidia-smi -q` **0 `ERR!`**.
+  - **LLM & AI Workloads:** `llama.cpp` CUDA 13.5 (`57.83 tok/s`, 30 CUDA Graphs reused), `strata` + `Qwen4-35B-A3B-Balanced` + `--ple-io direct --mtp --spec 2` (`104.4 tok/s`, HTTP 200), Windows ML / DirectML / CUDA EP (`4/4 PASS`).
+  - **Linux `nvdriver` Last-7-Days PR Ports (Wave 27):** PR #791, #795 (`0x2080_122b`/`0x2080_0138`), #796 (`0x2080_e61e`), #772 (`is_display_fused_off`), #820 (`normalize_virtual_edid_range_limits`).
+  - **Full Report:** [reports/wave21-27-4driver-rea-parity.md](reports/wave21-27-4driver-rea-parity.md) & [docs/REA_4DRIVER_PARITY_MATRIX.md](docs/REA_4DRIVER_PARITY_MATRIX.md).
+
 ## 0. Latest Status (2026-12-06 — Waves 17–20 Live RTX 5090 CUDA 13.5, `llama.cpp`, Windows ML/DirectML, & `strata` + `Qwen4-35B-A3B` E2E COMPLETE `[H]`)
 
 - **All Four Target End-to-End GPU Workloads PASS Live on VFIO RTX 5090 (`GB202`, `0x2b85`) under Pure `#![no_std]` Rust `nvdriver_wddm.sys` `v0.5.7.155` (`oem188.inf`):**
