@@ -385,7 +385,10 @@ impl RmServer {
             // returning NOT_SUPPORTED here triggers NVML's live GSP-RM thermal RPC fallback.
             req.status = NvStatus::NOT_SUPPORTED.0;
         } else {
-            req.status = NvStatus::OK.0;
+            // Do not claim OK without mapping a valid user-mode VA into `p_linear_address`,
+            // otherwise UMDs (e.g. `nvoglv64.dll` HOPPER_USERMODE_A PTIMER) dereference garbage.
+            req.linear_address = 0;
+            req.status = NvStatus::NOT_SUPPORTED.0;
         }
         req.encode(payload)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -798,7 +801,9 @@ impl RmServer {
                 payload[0..8].copy_from_slice(&cookie.to_le_bytes());
                 Ok(())
             }
-            esc_id::KMD_QUERY_CAPS_69 => {
+            esc_id::KMD_QUERY_CAPS_69
+            | esc_id::KMD_QUERY_GL_CAPS_A7
+            | esc_id::KMD_QUERY_GL_CAPS_124 => {
                 if payload.len() < 0x10 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
@@ -923,7 +928,7 @@ impl RmServer {
                 if payload.len() < 12 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                if hdr.client_signature == 0x4E56_4458 {
+                if hdr.client_signature == 0x4E56_4458 || hdr.client_signature == 0x4E56_474C {
                     // `nvwgf2umx` ("NVDX") uses `0x0100_0077` to map USERMODE PTIMER MMIO
                     // at `buf+0x34..0x3c` (`payload[4..12]`); returning NULL triggers its clean
                     // fallback in `ExecuteCommandLists`.
@@ -1188,9 +1193,11 @@ pub fn fill_umdriver_private(
     out[UMDRIVERPRIVATE_OFF_STATUS..UMDRIVERPRIVATE_OFF_STATUS + 4]
         .copy_from_slice(&1u32.to_le_bytes());
 
-    let chip_or_adapter = identity.map_or(adapter_id, |id| id.boot_id.chip_id);
+    // `+0x001C` is the 0-based WDDM GPU adapter index (`0..31`), used directly by
+    // `nvoglv64.dll` (`DrvPresentBuffers+0xaf50`) to index its 32-entry adapter table.
+    let gpu_instance = adapter_id.saturating_sub(1).min(31);
     out[UMDRIVERPRIVATE_OFF_ADAPTER_ID..UMDRIVERPRIVATE_OFF_ADAPTER_ID + 4]
-        .copy_from_slice(&chip_or_adapter.to_le_bytes());
+        .copy_from_slice(&gpu_instance.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
@@ -1925,10 +1932,7 @@ mod tests {
         out[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
 
         fill_umdriver_private(Some(id), 1, 0x0100, &mut out).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()),
-            0x1b2
-        );
+        assert_eq!(u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()), 0);
         assert_eq!(
             u32::from_le_bytes(out[0x3df8..0x3dfc].try_into().unwrap()),
             1
@@ -2719,7 +2723,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(r620_buf[0x1c..0x20].try_into().unwrap()),
-            0x1b2
+            0
         );
 
         // 2. R580 (582.78) 0xC115 handshake on GV100
@@ -2733,7 +2737,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(r580_buf[0x1c..0x20].try_into().unwrap()),
-            0x140
+            0
         );
 
         // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 47-bit for GB202) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
