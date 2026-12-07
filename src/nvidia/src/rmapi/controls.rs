@@ -605,11 +605,56 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
             0x01 => specs.pcie_lanes, // PCIE_GPU_LINK_LINECAPS / width
             0x02 => specs.pcie_gen,   // PCIE_GEN
             0x03 => P2P_CAPS_UNLOCKED_MASK,
+            0x0b => 0x01,        // COHERENT_DMA_FLAGS (supported)
+            0x0c => 0x01,        // NONCOHERENT_DMA_FLAGS (supported)
+            0x0d => 0x0001_0000, // GPU_GART_SIZE (64 GiB in MiB -> unlocks 64-bit WDDM sysmem pool)
+            0x32 => 0,           // GPU_GART_SIZE_HI (MiB high 32 bits)
             _ => 0,
         };
         wr32(params, base + 4, val);
     }
     NvStatus::OK
+}
+
+#[inline(never)]
+fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
+    let count = entries.len() / 8;
+    let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
+    let sm_ver = (specs.cc_major << 8) | specs.cc_minor;
+    for i in 0..count {
+        let base = i * 8;
+        let idx = rd32(entries, base);
+        let val = match idx {
+            0x00 => specs.sm_count,
+            0x01 => 32, // warp size
+            0x02 => specs.max_threads_per_sm,
+            0x03 => specs.cc_major,
+            0x04 => specs.cc_minor,
+            0x07 => specs.sm_count, // THREAD_STACK_SCALING_FACTOR / SHADER_PIPE_COUNT (non-zero divisor in nvoglv64)
+            0x08 => specs.sm_count, // SHADER_PIPE_SUB_COUNT
+            0x09 => sm_ver,         // SM_VERSION (0x0c00 for GB202)
+            0x0b => specs.sm_count * 128, // GPU_CORE_COUNT
+            0x0c => 12,             // LITTER_NUM_GPCS
+            0x0d => 8,              // LITTER_NUM_TPC_PER_GPC
+            0x0e => warps_per_sm,   // MAX_WARPS_PER_SM (48 on GB202)
+            0x10 => 12,             // LITTER_NUM_GPCS
+            0x14 => specs.sm_count, // LITTER_NUM_TPC / SHADER_PIPE_COUNT
+            0x17 => 1,              // MIN_WARP_PER_SM
+            0x1a => 1,              // THREAD_STACK_SCALING_FACTOR
+            0x20 => 2,              // LITTER_NUM_SM_PER_TPC
+            0x22 => 16,             // LITTER_NUM_FBPS
+            _ => 0,
+        };
+        wr32(entries, base + 4, val);
+    }
+}
+
+/// Fills an array of `NV2080_CTRL_GR_INFO` `(index: u32, data: u32)` pairs for
+/// `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) and `GR_GET_INFO_V2`.
+#[inline(never)]
+pub fn fill_gr_info_entries(identity: Option<ProbedIdentity>, entries: &mut [u8]) {
+    let specs = chip_specs(identity);
+    fill_gr_info_entries_specs(&specs, entries);
 }
 
 #[inline(never)]
@@ -622,19 +667,7 @@ fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if count > max_items {
         return NvStatus::INVALID_ARGUMENT;
     }
-    for i in 0..count {
-        let base = 4 + i * 8;
-        let idx = rd32(params, base);
-        let val = match idx {
-            0x00 => specs.sm_count,
-            0x01 => 32, // warp size
-            0x02 => specs.max_threads_per_sm,
-            0x03 => specs.cc_major,
-            0x04 => specs.cc_minor,
-            _ => 0,
-        };
-        wr32(params, base + 4, val);
-    }
+    fill_gr_info_entries_specs(specs, &mut params[4..4 + count * 8]);
     NvStatus::OK
 }
 
@@ -921,7 +954,7 @@ pub fn dispatch_rm_control_with_gpu_id(
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO => {
+        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO | 0x2080_012f | 0x2080_2a03 => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
@@ -1006,6 +1039,9 @@ pub fn dispatch_rm_control_with_gpu_id(
             NvStatus::OK
         }
         cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
+        // NV0090 (KERNEL_GRAPHICS_CONTEXT) controls queried by nvoglv64.dll during vkCreateDevice
+        // (e.g. 0x0090_010B = set/configure graphics context property, 4-byte param).
+        0x0090_0100..=0x0090_01ff => NvStatus::OK,
         _ => NvStatus::NOT_SUPPORTED,
     }
 }

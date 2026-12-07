@@ -3,6 +3,7 @@
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
 pub mod controls;
+pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
 use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_HEADER_BYTES};
@@ -37,9 +38,9 @@ pub mod rm_class {
     pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
 }
 
-const MAX_CLIENTS: usize = 32;
-const MAX_OBJECTS: usize = 128;
-const MAX_DMA_MAPPINGS: usize = 64;
+const MAX_CLIENTS: usize = 128;
+const MAX_OBJECTS: usize = 1024;
+const MAX_DMA_MAPPINGS: usize = 256;
 
 /// Default simulated GPU VA bump allocator base for `RM_MAP_MEMORY_DMA` (64 MiB aligned).
 const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
@@ -141,16 +142,37 @@ impl RmServer {
         }
     }
 
+    fn free_client_objects(&mut self, h_client: u32) {
+        if h_client == 0 {
+            return;
+        }
+        for obj in &mut self.objects {
+            if obj.in_use && obj.h_client == h_client {
+                obj.in_use = false;
+            }
+        }
+        for m in &mut self.dma_mappings {
+            if m.in_use && m.h_client == h_client {
+                m.in_use = false;
+            }
+        }
+    }
+
     fn has_client(&self, h_client: u32) -> bool {
         h_client != 0 && self.clients.contains(&h_client)
     }
 
     fn alloc_root(&mut self, requested: u32) -> Result<u32, NvStatus> {
-        let slot = self
-            .clients
-            .iter_mut()
-            .find(|c| **c == 0)
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let slot_idx = if let Some(i) = self.clients.iter().position(|c| *c == 0) {
+            i
+        } else {
+            // Recycle slot 0 (oldest client) when crashed processes leak RM handles.
+            let stale = self.clients[0];
+            self.free_client_objects(stale);
+            self.clients[0] = 0;
+            0
+        };
+        let slot = &mut self.clients[slot_idx];
         let handle = if requested != 0 {
             requested
         } else {
@@ -188,11 +210,21 @@ impl RmServer {
         {
             return Err(NvStatus::STATE_IN_USE);
         }
-        let slot = self
-            .objects
-            .iter_mut()
-            .find(|o| !o.in_use)
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let slot_idx = if let Some(i) = self.objects.iter().position(|o| !o.in_use) {
+            i
+        } else {
+            // Recycle objects belonging to the oldest other client if crashed processes leaked handles.
+            if let Some(ci) = self.clients.iter().position(|&c| c != 0 && c != h_root) {
+                let stale = self.clients[ci];
+                self.free_client_objects(stale);
+                self.clients[ci] = 0;
+            }
+            self.objects
+                .iter()
+                .position(|o| !o.in_use)
+                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?
+        };
+        let slot = &mut self.objects[slot_idx];
         *slot = RmObjectEntry {
             in_use: true,
             h_client: h_root,
@@ -801,6 +833,11 @@ impl RmServer {
                 payload[0..8].copy_from_slice(&cookie.to_le_bytes());
                 Ok(())
             }
+            // 0x0100_0021: KMD_QUERY_RESET_COUNT (0x38 B, 8-byte payload {is_lost=0, reset_count=0}).
+            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+                payload.fill(0);
+                Ok(())
+            }
             esc_id::KMD_QUERY_CAPS_69
             | esc_id::KMD_QUERY_GL_CAPS_A7
             | esc_id::KMD_QUERY_GL_CAPS_124 => {
@@ -939,12 +976,17 @@ impl RmServer {
                     payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
                 }
             }
+            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+                payload.fill(0);
+            }
             esc_id::KMD_QUERY_REGISTRY
             | esc_id::KMD_GET_DRIVER_VERSION
             | esc_id::KMD_GET_PCI_LOCATION
             | esc_id::KMD_QUERY_FEATURE_MASK
             | esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE
             | esc_id::KMD_QUERY_CAPS_69
+            | esc_id::KMD_QUERY_GL_CAPS_A7
+            | esc_id::KMD_QUERY_GL_CAPS_124
             | esc_id::KMD_QUERY_GL_FEATURE
             | esc_id::KMD_QUERY_REBAR_STATE
             | esc_id::KMD_D3D_SET_CTX_PROP
@@ -1215,6 +1257,49 @@ pub fn fill_umdriver_private(
         .copy_from_slice(&rev_id.to_le_bytes());
 
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
+        // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
+        // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
+        {
+            const GR_CACHE_OFF: usize = 0x01eb;
+            const GR_CACHE_COUNT: usize = 63;
+            for i in 0..GR_CACHE_COUNT {
+                let off = GR_CACHE_OFF + i * 8;
+                out[off..off + 4].copy_from_slice(&(i as u32).to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+            }
+            fill_gr_info_entries(
+                identity,
+                &mut out[GR_CACHE_OFF..GR_CACHE_OFF + GR_CACHE_COUNT * 8],
+            );
+        }
+        // Cached `NV2080_CTRL_FB_INFO[69]` table at `+0x11AB..+0x13D3` (69 * 8B `(index, data)`),
+        // read directly by `nvoglv64.dll` (`0x180a7a259`) to serve `NV2080_CTRL_CMD_FB_GET_INFO`.
+        {
+            const FB_CACHE_OFF: usize = 0x11ab;
+            const FB_CACHE_COUNT: usize = 69;
+            let vram_kb: u32 = match identity.map(|id| id.arch_family) {
+                Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
+                Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
+                Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
+                _ => 32_607 * 1024,
+            };
+            for i in 0..FB_CACHE_COUNT {
+                let off = FB_CACHE_OFF + i * 8;
+                let idx = i as u32;
+                let val: u32 = match idx {
+                    0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
+                    0x02 => 18,                           // RAM_TYPE = GDDR7
+                    0x05 => 512,                          // BUS_WIDTH
+                    0x06 => 16,                           // PARTITION_COUNT
+                    0x07 => 256,                          // RAM_CFG_STRAP
+                    0x10 => 96 * 1024 * 1024,             // L2_CACHE_SIZE (96 MiB)
+                    0x15 => 16,                           // FBP_COUNT
+                    _ => 0,
+                };
+                out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
+            }
+        }
         let pci_bus = (gpu_id >> 8) & 0xff;
         // Bus type at `+0x13d7` = 3 (PCI Express), checked by `nvdxgdmal64.dll` (`0x180002c43`)
         // before copying PCI domain/bus/device (`+0x1537`, `+0x144f`, `+0x1457`).
@@ -1256,20 +1341,24 @@ pub fn fill_umdriver_private(
         // `+0x7327 + i * 0x28`: +0x00 engine_type, +0x08 hw_queue_supported (0 = WDDM 2.0 virtual context)
         if out.len() >= 0x7803 {
             out[0x77ff..0x7803].copy_from_slice(&4u32.to_le_bytes());
-            // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000)
+            // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000, +0x04 enabled = 1)
             out[0x7327..0x732b].copy_from_slice(&1u32.to_le_bytes());
+            out[0x732b..0x732f].copy_from_slice(&1u32.to_le_bytes());
             out[0x732f..0x7333].copy_from_slice(&0u32.to_le_bytes());
             out[0x7333..0x7337].copy_from_slice(&0u32.to_le_bytes());
-            // Node 1: Copy Engine CE0 (engine_type = 0x0b -> 0x2000)
+            // Node 1: Copy Engine CE0 (engine_type = 0x0b -> 0x2000, +0x04 enabled = 1)
             out[0x734f..0x7353].copy_from_slice(&0x0bu32.to_le_bytes());
+            out[0x7353..0x7357].copy_from_slice(&1u32.to_le_bytes());
             out[0x7357..0x735b].copy_from_slice(&0u32.to_le_bytes());
             out[0x735b..0x735f].copy_from_slice(&0u32.to_le_bytes());
-            // Node 2: Paging / Copy Engine CE1 (engine_type = 0x0c)
+            // Node 2: Paging / Copy Engine CE1 (engine_type = 0x0c, +0x04 enabled = 1)
             out[0x7377..0x737b].copy_from_slice(&0x0cu32.to_le_bytes());
+            out[0x737b..0x737f].copy_from_slice(&1u32.to_le_bytes());
             out[0x737f..0x7383].copy_from_slice(&0u32.to_le_bytes());
             out[0x7383..0x7387].copy_from_slice(&0u32.to_le_bytes());
-            // Node 3: Async Compute / D3D12 Compute Queue (engine_type = 0x17)
+            // Node 3: Async Compute / D3D12 Compute Queue (engine_type = 0x17, +0x04 enabled = 1)
             out[0x739f..0x73a3].copy_from_slice(&0x17u32.to_le_bytes());
+            out[0x73a3..0x73a7].copy_from_slice(&1u32.to_le_bytes());
             out[0x73a7..0x73ab].copy_from_slice(&0u32.to_le_bytes());
             out[0x73ab..0x73af].copy_from_slice(&0u32.to_le_bytes());
         }
@@ -1283,6 +1372,22 @@ pub fn fill_umdriver_private(
             _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
         };
         out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
+        // Dedicated/BAR1 & system/GART memory budget in bytes (`nvoglv64.dll` `0x180a7fd67`
+        // checks `[rax + 0xB9B0]` = `UMDRIVERPRIVATE[+0xB978]` against SysMem alloc size).
+        let sysmem_budget: u64 = 16u64 * 1024 * 1024 * 1024;
+        out[0xb970..0xb978].copy_from_slice(&vram_bytes.to_le_bytes());
+        out[0xb978..0xb980].copy_from_slice(&sysmem_budget.to_le_bytes());
+        // Per-GPU submission/channel caps flags (`UMDRIVERPRIVATE[+0x1D02]`, read by `nvoglv64.dll`
+        // at `0xA672DC`: `[r9+0x1D3A]`, stride `0x110` per GPU):
+        // bit 7 (`0x80`) -> bit 1 (`0x02`) and bit 8 (`0x100`) -> bit 0 (`0x01`) of `[+0x31A20]`.
+        for node_i in 0..8usize {
+            let off = 0x1d02 + node_i * 0x110;
+            out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
+        }
+        if out.len() >= 0xcd38 {
+            let gname = b"NVIDIA GeForce RTX 5090\0";
+            out[0xccf8..0xccf8 + gname.len()].copy_from_slice(gname);
+        }
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
         // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
         // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc9c0`, `0xcbc0`, etc.) by `nvcuda64.dll` (`0x1804bdffd`).
@@ -1334,6 +1439,28 @@ pub fn fill_umdriver_private(
         let total_lanes = sm_count.saturating_mul(128);
         out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
         out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
+        // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
+        // at `+0x13d3..+0x1573`, read directly by `nvoglv64.dll` (`DrvPresentBuffers+0x1b145`)
+        // to service `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`0x2080_1823`) without a kernel roundtrip.
+        // Entry `0x0d` (`GPU_GART_SIZE` in MiB) MUST be non-zero so `nvBaseAllocator` initializes
+        // non-zero system-memory/pushbuffer pool capacity during `vkCreateDevice`.
+        for idx in 0u32..52u32 {
+            let off = 0x13d3 + (idx as usize) * 8;
+            let val: u32 = match idx {
+                0x00 => 0x03,                 // BUS_TYPE = PCI_EXPRESS
+                0x01 => 16,                   // PCIE_GPU_LINK_LINECAPS (x16)
+                0x02 => 5,                    // PCIE_GEN (Gen5)
+                0x03 => 0x0000_000f,          // P2P caps unlocked
+                0x0b => 0x01,                 // COHERENT_DMA_FLAGS
+                0x0c => 0x01,                 // NONCOHERENT_DMA_FLAGS
+                0x0d => 0x0001_0000,          // GPU_GART_SIZE = 64 GiB (in MiB)
+                0x0f => (gpu_id >> 8) & 0xff, // BUS_NUMBER (e.g. PCI bus 6)
+                0x32 => 0x00,                 // GPU_GART_SIZE_HI
+                _ => 0,
+            };
+            out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
         out[0x1893..0x1897].copy_from_slice(&shader_isa_id.to_le_bytes());
         // +0x189f bit 31 is CacheCoherent (read by nvwgf2umx+0x5f6734); must be 0 for discrete non-UMA GPUs.
         out[0x189f..0x18a3].copy_from_slice(&0u32.to_le_bytes());

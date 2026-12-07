@@ -458,6 +458,11 @@ impl GspRuntimeSession {
                     u64::from(d(28)),
                     u64::from(d(32)),
                 );
+                // Advance past corrupted or already-SEEN slot so the msgq never wedges permanently.
+                self.shm_wr32(first_off as u64, MCTP_MAGIC_SEEN);
+                self.msgq_read_ptr = base_r.wrapping_add(pages.max(1));
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                bar0.write32(NV_PGSP_MSGQ_TAIL_0, self.msgq_read_ptr);
                 return Err(NvStatus::INVALID_DATA);
             }
         };
@@ -2257,6 +2262,30 @@ impl GspRuntimeSession {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             match self.forward_rm_control_live(bar0, ch.cmd, params) {
                                 Ok(st) => {
+                                    // GSP-RM does not own the host OS GART/aperture size; patch
+                                    // `NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_SIZE` (0x0d) when 0.
+                                    if ch.cmd == 0x2080_1823
+                                        && st == NvStatus::OK
+                                        && params.len() >= 12
+                                    {
+                                        let cnt =
+                                            u32::from_le_bytes(params[0..4].try_into().unwrap())
+                                                as usize;
+                                        let max_items = (params.len() - 4) / 8;
+                                        for i in 0..cnt.min(max_items) {
+                                            let base = 4 + i * 8;
+                                            let idx = u32::from_le_bytes(
+                                                params[base..base + 4].try_into().unwrap(),
+                                            );
+                                            let val = u32::from_le_bytes(
+                                                params[base + 4..base + 8].try_into().unwrap(),
+                                            );
+                                            if idx == 0x0d && val == 0 {
+                                                params[base + 4..base + 8]
+                                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                                            }
+                                        }
+                                    }
                                     ch.status = st.0;
                                     let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                     buf[0x2c..0x30]

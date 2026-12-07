@@ -259,6 +259,38 @@ unsafe fn handle_admin_rm_control_nvos54(
     let mut bus_info_count: usize = 0;
     let mut bus_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut bus_v2_len: usize = 0;
+    // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`, 32B:
+    // `+0x00 grInfoListSize`, `+0x08 NvP64 grInfoList`) at PASSIVE_LEVEL.
+    if req.cmd == 0x2080_1201 && !bounce_raw.is_null() && psize >= 16 {
+        let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
+        let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
+        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let identity = if !ctx_ptr.is_null() {
+            unsafe { (*ctx_ptr).adapter.identity }
+        } else {
+            None
+        };
+        let mut st_gr = NvStatus::INVALID_ARGUMENT;
+        if cnt > 0 && cnt <= 64 && ptr != 0 {
+            let bytes = cnt * 8;
+            let ep = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, NVWIN_POOL_TAG) };
+            if !ep.is_null() {
+                let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
+                if unsafe { copy_from_user(ptr, eslice) } {
+                    nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+                    if unsafe { copy_to_user(ptr, eslice) } {
+                        st_gr = NvStatus::OK;
+                    }
+                }
+                unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
+            }
+        }
+        unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
+        req.status = st_gr.0;
+        let _ = req.encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + 0x20]);
+        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(hdr.size as usize);
+    }
     if req.cmd == 0x2080_1802 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
         let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
@@ -304,7 +336,24 @@ unsafe fn handle_admin_rm_control_nvos54(
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
             let gsp = unsafe { &mut *ctx.gsp_session };
             match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice) {
-                Ok(s) => s,
+                Ok(s) => {
+                    if s == NvStatus::OK && vslice.len() >= 12 {
+                        let cnt = u32::from_le_bytes(vslice[0..4].try_into().unwrap()) as usize;
+                        let max_items = (vslice.len() - 4) / 8;
+                        for i in 0..cnt.min(max_items) {
+                            let base = 4 + i * 8;
+                            let idx =
+                                u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
+                            let val =
+                                u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
+                            if idx == 0x0d && val == 0 {
+                                vslice[base + 4..base + 8]
+                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                            }
+                        }
+                    }
+                    s
+                }
                 Err(_) => NvStatus::NOT_SUPPORTED,
             }
         } else {
@@ -324,7 +373,30 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let gsp = unsafe { &mut *ctx.gsp_session };
                 if gsp.ready {
                     match gsp.forward_rm_control_live(&mut ctx.bar0_map, req.cmd, params_slice) {
-                        Ok(gsp_st) => gsp_st,
+                        Ok(gsp_st) => {
+                            if req.cmd == 0x2080_1823
+                                && gsp_st == NvStatus::OK
+                                && params_slice.len() >= 12
+                            {
+                                let cnt = u32::from_le_bytes(params_slice[0..4].try_into().unwrap())
+                                    as usize;
+                                let max_items = (params_slice.len() - 4) / 8;
+                                for i in 0..cnt.min(max_items) {
+                                    let base = 4 + i * 8;
+                                    let idx = u32::from_le_bytes(
+                                        params_slice[base..base + 4].try_into().unwrap(),
+                                    );
+                                    let val = u32::from_le_bytes(
+                                        params_slice[base + 4..base + 8].try_into().unwrap(),
+                                    );
+                                    if idx == 0x0d && val == 0 {
+                                        params_slice[base + 4..base + 8]
+                                            .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                                    }
+                                }
+                            }
+                            gsp_st
+                        }
                         Err(_) => ctx.rm_server.dispatch_control_params(
                             identity,
                             req.h_client,
