@@ -249,6 +249,7 @@ pub struct WddmAdapterContext {
     pub dxgk_interface: DxgkInterface,
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
+    pub adapter_luid: u64,
     pub bar1_pa: u64,
     pub bar1_size: u64,
     pub d3d_q: [PendingD3dSub; 64],
@@ -309,7 +310,8 @@ struct WddmHwQueueWrapper {
 pub struct DxgkStartInfo {
     pub required_dma_queue_entry: u32,
     pub adapter_guid: [u8; 16],
-    pub adapter_luid: u64,
+    pub adapter_luid_low: u32,
+    pub adapter_luid_high: i32,
     pub flags: u32,
 }
 
@@ -1635,7 +1637,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
 
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
-    _dxgk_start_info: *const DxgkStartInfo,
+    dxgk_start_info: *const DxgkStartInfo,
     dxgk_interface: *const DxgkInterface,
     number_of_video_present_sources: *mut u32,
     number_of_children: *mut u32,
@@ -1646,6 +1648,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
+    if !dxgk_start_info.is_null() {
+        let si = unsafe { &*dxgk_start_info };
+        ctx.adapter_luid =
+            (u64::from(si.adapter_luid_high as u32) << 32) | u64::from(si.adapter_luid_low);
+    }
     for f in &LAST_NOTIFIED_NODE_FENCE {
         f.store(0, Ordering::Release);
     }
@@ -2432,7 +2439,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     out[..0x10].copy_from_slice(inp);
                 }
                 match fill_umdriver_private(ctx.adapter.identity, 1, ctx.rm_server.gpu_id(), out) {
-                    Ok(()) => NtStatus::SUCCESS.raw(),
+                    Ok(()) => {
+                        if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
+                            out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
+                        }
+                        NtStatus::SUCCESS.raw()
+                    }
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
             }
