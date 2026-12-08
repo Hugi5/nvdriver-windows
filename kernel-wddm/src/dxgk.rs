@@ -4823,15 +4823,91 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     st
 }
 
-unsafe extern "system" fn dxgk_ddi_create_hw_context(_device: Pvoid, _args: Pvoid) -> NtStatusRaw {
-    NtStatus::NOT_SUPPORTED.raw()
+/// WDDM 2.4+ `DXGKARG_CREATEHWCONTEXT` (`0x28` B) for Hardware-Accelerated GPU Scheduling (HAGS).
+#[repr(C)]
+struct DxgkArgCreateHwContext {
+    pub h_hw_context: Pvoid,
+    pub node_ordinal: u32,
+    pub engine_affinity: u32,
+    pub flags: u32,
+    pub private_driver_data_size: u32,
+    pub p_private_driver_data: Pvoid,
+    pub context_info_flags: u32,
+    pub _pad: u32,
 }
 
-unsafe extern "system" fn dxgk_ddi_destroy_hw_context(_h_hw_context: Pvoid) -> NtStatusRaw {
+unsafe extern "system" fn dxgk_ddi_create_hw_context(device: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if device.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let dev = unsafe { &*device.cast::<WddmDeviceWrapper>() };
+    if dev.adapter.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *dev.adapter };
+    let arg = unsafe { &mut *args.cast::<DxgkArgCreateHwContext>() };
+    let handle = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        match ctx
+            .wddm_state
+            .create_context(dev.handle, arg.node_ordinal, arg.engine_affinity)
+        {
+            Ok(h) => h,
+            Err(e) => return NtStatus::from_nv_status(e).raw(),
+        }
+    };
+    let raw = unsafe {
+        ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            size_of::<WddmContextWrapper>(),
+            NVWIN_POOL_TAG,
+        )
+    };
+    if raw.is_null() {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx.wddm_state.destroy_context(handle);
+        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+    }
+    unsafe {
+        let cw = raw.cast::<WddmContextWrapper>();
+        (*cw).adapter = dev.adapter;
+        (*cw).handle = handle;
+        (*cw).node_ordinal = arg.node_ordinal;
+    }
+    arg.h_hw_context = raw;
+    klog::record(
+        b"CrHwCtx",
+        u64::from(handle),
+        u64::from(arg.node_ordinal),
+        u64::from(arg.flags),
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
-unsafe extern "system" fn dxgk_ddi_reset_hw_engine(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
+unsafe extern "system" fn dxgk_ddi_destroy_hw_context(h_hw_context: Pvoid) -> NtStatusRaw {
+    if h_hw_context.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let cw = unsafe { &*h_hw_context.cast::<WddmContextWrapper>() };
+    if !cw.adapter.is_null() {
+        let ctx = unsafe { &mut *cw.adapter };
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx.wddm_state.destroy_context(cw.handle);
+    }
+    unsafe { ExFreePoolWithTag(h_hw_context, NVWIN_POOL_TAG) };
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_reset_hw_engine(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    let node_ordinal = unsafe { *args.cast::<u32>() };
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let _ = ctx.wddm_state.reset_from_timeout();
+    klog::record(b"RstHwEng", u64::from(node_ordinal), 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
