@@ -1335,6 +1335,27 @@ pub fn fill_umdriver_private(
             out[0x3e84..0x3e88].copy_from_slice(&pci_bus.to_le_bytes());
             out[0x3e88..0x3e8c].copy_from_slice(&0u32.to_le_bytes());
         }
+        // Cached `NV2080_CTRL_GR_GET_ZCULL_INFO` table at `+0x6fcb..+0x6ff3`,
+        // read by `nvwgf2umx.dll` (`0xac6d2b`) during D3D12/D3D11 2D render-target
+        // & depth-stencil creation (non-zero SubregionWidthAlignPixels/HeightAlignPixels
+        // at `+0x6feb`/`+0x6fef` prevent div-by-zero in ZCull subregion setup).
+        if out.len() >= 0x6ff3 {
+            let zcull_fields: [(usize, u32); 10] = [
+                (0x6fcb, 12288), // aliquotTotal
+                (0x6fcf, 16),    // widthAlignPixels
+                (0x6fd3, 16),    // heightAlignPixels
+                (0x6fd7, 16384), // pixelSquaresByAliquots
+                (0x6fdb, 32),    // zcullRegionByteMultiplier
+                (0x6fdf, 32),    // zcullRegionHeaderSize
+                (0x6fe3, 32),    // zcullSubregionHeaderSize
+                (0x6fe7, 0),     // subregionCount
+                (0x6feb, 16),    // subregionWidthAlignPixels
+                (0x6fef, 16),    // subregionHeightAlignPixels
+            ];
+            for (off, val) in zcull_fields {
+                out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
         // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and checked by
         // `nvcuda64.dll` (`0x1804c0f00`) during `cuCtxCreate_v2`:
         // `+0x77ff`: node_count (2: node 0 = 3D/Compute `1 -> 0x1000`, node 1 = Copy `0x0b -> 0x2000`)
