@@ -349,6 +349,9 @@ unsafe fn handle_admin_rm_control_nvos54(
                             if idx == 0x0d && val == 0 {
                                 vslice[base + 4..base + 8]
                                     .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                            } else if idx == 0x0f && val == 0 {
+                                let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
+                                vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
                             }
                         }
                     }
@@ -392,6 +395,10 @@ unsafe fn handle_admin_rm_control_nvos54(
                                     if idx == 0x0d && val == 0 {
                                         params_slice[base + 4..base + 8]
                                             .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                                    } else if idx == 0x0f && val == 0 {
+                                        let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
+                                        params_slice[base + 4..base + 8]
+                                            .copy_from_slice(&pci_bus.to_le_bytes());
                                     }
                                 }
                             }
@@ -455,7 +462,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let p_ver = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 let p_tit = u64::from_le_bytes(slice[0x18..0x20].try_into().unwrap());
                 if p_drv != 0 {
-                    let _ = unsafe { copy_to_user(p_drv, b"621.01\0") };
+                    let _ = unsafe { copy_to_user(p_drv, b"621.47\0") };
                 }
                 if p_ver != 0 {
                     let _ = unsafe { copy_to_user(p_ver, b"r620_97-3\0") };
@@ -467,6 +474,28 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
                     let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                }
+            } else if req.cmd == 0x2080_1002 && psize >= 16 {
+                // NV2080_CTRL_CMD_CLK_GET_INFO: +0x00 flags, +0x04 listSize, +0x08 NvP64 list
+                // Each NV2080_CTRL_CLK_INFO entry is 28 bytes (+0x04 domain, +0x08 actualFreq, +0x0c targetFreq).
+                let cnt = u32::from_le_bytes(slice[0x04..0x08].try_into().unwrap()) as usize;
+                let uptr = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
+                if cnt > 0 && cnt <= 32 && uptr != 0 {
+                    let mut entry = [0u8; 28];
+                    for i in 0..cnt {
+                        let ea = uptr.wrapping_add((i * 28) as u64);
+                        if unsafe { copy_from_user(ea, &mut entry) } {
+                            let dom = u32::from_le_bytes(entry[0x04..0x08].try_into().unwrap());
+                            let freq_khz: u32 = match dom {
+                                0x0000_0020 | 0x0000_0040 => 14_000_000, // MCLK (GDDR7)
+                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000, // GPC/SYS
+                                _ => 1_500_000,
+                            };
+                            entry[0x08..0x0c].copy_from_slice(&freq_khz.to_le_bytes());
+                            entry[0x0c..0x10].copy_from_slice(&freq_khz.to_le_bytes());
+                            let _ = unsafe { copy_to_user(ea, &entry) };
+                        }
+                    }
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };

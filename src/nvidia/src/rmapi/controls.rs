@@ -405,7 +405,7 @@ fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    const CLASSES: [u32; 11] = [
+    const CLASSES: [u32; 21] = [
         0x0080, // NV01_DEVICE_0
         0x2080, // NV20_SUBDEVICE_0
         0x90f1, // FERMI_VASPACE_A
@@ -413,10 +413,20 @@ fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
         0xa0bc, // NVENC_SW_SESSION (unlocked)
         0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
         0xc96f, // HOPPER_CHANNEL_GPFIFO_A
+        0xca6f, // BLACKWELL_CHANNEL_GPFIFO_B
         0xce97, // BLACKWELL_B (3D)
+        0xcab5, // BLACKWELL_DMA_COPY_A
         0xceb5, // BLACKWELL_DMA_COPY_B
         0xcec0, // BLACKWELL_COMPUTE_B (GB202)
         0xcdc0, // BLACKWELL_COMPUTE_A
+        0xd1b0, // NVD1B0_VIDEO_DECODER (Blackwell NVDEC)
+        0xcfb0, // NVCFB0_VIDEO_DECODER
+        0xceb0, // NVCEB0_VIDEO_DECODER
+        0xd1b7, // NVD1B7_VIDEO_ENCODER (Blackwell NVENC)
+        0xcfb7, // NVCFB7_VIDEO_ENCODER
+        0xceb7, // NVCEB7_VIDEO_ENCODER
+        0xcefa, // NVCEFA_VIDEO_OFA (Blackwell OFA)
+        0xc9d1, // NVC9D1_VIDEO_NVJPG (NVJPG)
     ];
     let cap = ((params.len() - 4) / 4).min(CLASSES.len());
     wr32(params, 0, cap as u32);
@@ -757,6 +767,11 @@ fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     } else {
         877_000
     };
+    // Preserve params[0x04..0x10] (clkInfoListSize + NvP64 clkInfoList) when called as
+    // pointer-bearing NV2080_CTRL_CMD_CLK_GET_INFO (0x2080_1002); admin.rs marshals entries.
+    if params.len() == 16 && rd32(params, 0x04) > 0 && rd32(params, 0x04) <= 32 {
+        return NvStatus::OK;
+    }
     wr32(params, 0x00, 0x0000_0003); // GPC + MCLK domains
     wr32(params, 0x04, sm_khz);
     wr32(params, 0x08, mem_khz);
@@ -1042,6 +1057,34 @@ pub fn dispatch_rm_control_with_gpu_id(
         // NV0090 (KERNEL_GRAPHICS_CONTEXT) controls queried by nvoglv64.dll during vkCreateDevice
         // (e.g. 0x0090_010B = set/configure graphics context property, 4-byte param).
         0x0090_0100..=0x0090_01ff => NvStatus::OK,
+        0x2080_122b | 0x2080_0138 => {
+            // Wave 27 (Linux nvdriver PR #795): physical GPC ID -> TPC mask lookup.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let phys_gpc_id = rd32(params, 0);
+            let max_gpcs: u32 = match identity.map(|id| id.arch_family) {
+                Some(ArchFamily::Blackwell2 | ArchFamily::Ada | ArchFamily::Hopper) => 12,
+                _ => 6,
+            };
+            if phys_gpc_id >= max_gpcs {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let tpc_mask: u32 = match identity.map(|id| id.arch_family) {
+                Some(ArchFamily::Blackwell2) if phys_gpc_id >= 11 => 0x0000,
+                _ => 0x00ff,
+            };
+            wr32(params, 4, tpc_mask);
+            NvStatus::OK
+        }
+        0x2080_e61e => {
+            // Wave 27 (Linux nvdriver PR #796): refuse local power-limit mutation on GSP-RM GPUs.
+            if identity.is_none_or(|id| id.gsp_firmware.is_some()) {
+                NvStatus::NOT_SUPPORTED
+            } else {
+                NvStatus::OK
+            }
+        }
         _ => NvStatus::NOT_SUPPORTED,
     }
 }

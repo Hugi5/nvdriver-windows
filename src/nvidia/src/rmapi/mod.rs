@@ -1382,6 +1382,16 @@ pub fn fill_umdriver_private(
             out[0x73a3..0x73a7].copy_from_slice(&1u32.to_le_bytes());
             out[0x73a7..0x73ab].copy_from_slice(&0u32.to_le_bytes());
             out[0x73ab..0x73af].copy_from_slice(&0u32.to_le_bytes());
+            // Node 4: Video Decode / NVDEC0 (engine_type = 0x02, +0x04 enabled = 1)
+            out[0x73c7..0x73cb].copy_from_slice(&0x02u32.to_le_bytes());
+            out[0x73cb..0x73cf].copy_from_slice(&1u32.to_le_bytes());
+            out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
+            out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
+            // Node 5: Video Encode / NVENC0 (engine_type = 0x04, +0x04 enabled = 1)
+            out[0x73ef..0x73f3].copy_from_slice(&0x04u32.to_le_bytes());
+            out[0x73f3..0x73f7].copy_from_slice(&1u32.to_le_bytes());
+            out[0x73f7..0x73fb].copy_from_slice(&0u32.to_le_bytes());
+            out[0x73fb..0x73ff].copy_from_slice(&0u32.to_le_bytes());
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
@@ -1424,7 +1434,7 @@ pub fn fill_umdriver_private(
             }
             _ => &[
                 0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
-                0x0080,
+                0x0080, 0xa0bc, 0xd1b0, 0xcfb0, 0xceb0, 0xd1b7, 0xcfb7, 0xceb7, 0xcefa, 0xc9d1,
             ],
         };
         out[0xb998..0xb99c].copy_from_slice(&(classes.len() as u32).to_le_bytes());
@@ -1629,7 +1639,7 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 4 (node 0 = 3D, node 1 = Copy, node 2 = Paging, node 3 = Compute)
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 6 (3D, Copy, Paging, Compute, VideoDecode, VideoEncode)
     out[0x04C..0x050].copy_from_slice(&4u32.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
     out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
@@ -3174,7 +3184,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb998..0xb99c].try_into().unwrap()),
-            11
+            20
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb99c..0xb9a0].try_into().unwrap()),

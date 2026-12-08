@@ -212,6 +212,21 @@ impl Default for DisplayEngine {
     }
 }
 
+/// Wave 27 (Linux nvdriver PR #772): returns `true` for headless / display-fused-off SKUs
+/// (e.g. CMP 40HX `0x1f0b`, CMP 70HX `0x248a`) that must skip GSP-RM display instance setup.
+pub const fn is_display_fused_off(pci_device_id: u16) -> bool {
+    matches!(pci_device_id, 0x1f0b | 0x248a)
+}
+
+/// Wave 27 (Linux nvdriver PR #820): patches a 128-byte virtual EDID base block so the
+/// monitor range descriptor advertises range limits only (`[0x52] = 0x01`, no default GTF)
+/// and updates the EDID checksum at `[0x7f]`.
+pub fn normalize_virtual_edid_range_limits(edid: &mut [u8; 128]) {
+    edid[0x52] = 0x01;
+    let sum: u8 = edid[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    edid[0x7f] = 0u8.wrapping_sub(sum);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +328,20 @@ mod tests {
                 .authenticate_head(0, hdcp::HdcpVersion::Hdcp22, [0; 5]),
             NvStatus::OK
         );
+    }
+
+    #[test]
+    fn wave27_pr772_and_pr820_display_helpers() {
+        assert!(is_display_fused_off(0x1f0b)); // CMP 40HX
+        assert!(is_display_fused_off(0x248a)); // CMP 70HX
+        assert!(!is_display_fused_off(0x2b85)); // RTX 5090
+        let mut edid = [0u8; 128];
+        edid[0] = 0x00;
+        edid[1] = 0xff;
+        edid[0x52] = 0x00;
+        normalize_virtual_edid_range_limits(&mut edid);
+        assert_eq!(edid[0x52], 0x01);
+        let sum: u8 = edid.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(sum, 0);
     }
 }

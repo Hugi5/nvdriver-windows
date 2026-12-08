@@ -8,7 +8,7 @@ use nv_win_abi::wddm::esc_id;
 
 /// Every R620 (`620.x`/`621.x`) exported RM control whose parameter struct holds an `NvP64`
 /// (excluding the 3 `ROUTE_TO_PHYSICAL` flat controls): 53 sorted command IDs.
-pub const NVP64_CONTROLS_620: [u32; 53] = [
+pub const NVP64_CONTROLS_620: [u32; 56] = [
     0x0000_0127, // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS
     0x0000_0130, // NV0000_CTRL_CMD_SYSTEM_EXECUTE_ACPI_METHOD
     0x0000_013b, // NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
@@ -34,6 +34,9 @@ pub const NVP64_CONTROLS_620: [u32; 53] = [
     0x2080_016e, // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO
     0x2080_01e8, // NV2080_CTRL_CMD_GPU_RPC_GSP_TEST
     0x2080_01f2, // NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL
+    0x2080_1002, // NV2080_CTRL_CMD_CLK_GET_INFO
+    0x2080_1005, // NV2080_CTRL_CMD_CLK_GET_PSTATES2_INFO
+    0x2080_1008, // NV2080_CTRL_CMD_CLK_GET_EXTENDED_INFO
     0x2080_110b, // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS
     0x2080_1201, // NV2080_CTRL_CMD_GR_GET_INFO
     0x2080_1219, // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO
@@ -66,7 +69,7 @@ pub const NVP64_CONTROLS_620: [u32; 53] = [
 
 /// Every R580 (`580.x`/`582.x`) exported RM control whose parameter struct holds an `NvP64`:
 /// 50 sorted command IDs.
-pub const NVP64_CONTROLS_580: [u32; 50] = [
+pub const NVP64_CONTROLS_580: [u32; 53] = [
     0x0000_0127,
     0x0000_0130,
     0x0000_0202,
@@ -90,6 +93,9 @@ pub const NVP64_CONTROLS_580: [u32; 50] = [
     0x2080_0124,
     0x2080_016e,
     0x2080_01e8,
+    0x2080_1002,
+    0x2080_1005,
+    0x2080_1008,
     0x2080_110b,
     0x2080_1201,
     0x2080_1219,
