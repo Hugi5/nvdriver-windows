@@ -2683,6 +2683,26 @@ mod tests {
             run_ctrl(&mut srv, gb202, c, &mut b);
         }
 
+        // Linux nvdriver PR #838: NV_MEMORY_MAPPER (0x00fe) queue submit & admission bounds
+        let mut mm_ok = [0u8; 8];
+        mm_ok[0..4].copy_from_slice(&4u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x00fe_0101, &mut mm_ok);
+        assert_eq!(u32::from_le_bytes(mm_ok[4..8].try_into().unwrap()), 4);
+        let mut mm_oob = [0u8; 8];
+        mm_oob[0..4].copy_from_slice(&512u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(gb202),
+                0x0600,
+                0x00fe_0101,
+                &mut mm_oob
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+        let mut mm_rz = [0u8; 4];
+        mm_rz[0..4].copy_from_slice(&1024u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x00fe_0102, &mut mm_rz);
+
         // Linux nvdriver PR #795: 0x2080_1213 returns NV_OK + 0 for fused/out-of-range GPCs
         let mut tpc = [0u8; 8];
         tpc[0..4].copy_from_slice(&11u32.to_le_bytes()); // GB202 fused GPC11

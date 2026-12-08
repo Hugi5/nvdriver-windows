@@ -215,6 +215,23 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 0) => {
+            // Linux nvdriver PR #654: GA100 (A100 PCIe 40GB HBM2e, cc 8.0, 108 SMs, 5120-bit)
+            ChipSpecs {
+                name: b"NVIDIA A100-PCIE-40GB\0",
+                short_name: b"GA100\0",
+                pci_device_id: 0x20f1,
+                vram_mb: 40 * 1024,
+                bus_width_bits: 5120,
+                sm_count: 108,
+                max_threads_per_sm: 2048,
+                cc_major: 8,
+                cc_minor: 0,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+            }
+        }
         ArchFamily::Ampere => ChipSpecs {
             name: b"NVIDIA GeForce RTX 3090\0",
             short_name: b"GA102\0",
@@ -243,6 +260,23 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
+        ArchFamily::Pascal if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
+            // Linux nvdriver PR #809: GP104 (Tesla P4, cc 6.1, 20 SMs, 256-bit GDDR5)
+            ChipSpecs {
+                name: b"NVIDIA Tesla P4\0",
+                short_name: b"GP104\0",
+                pci_device_id: 0x1bb3,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 20,
+                max_threads_per_sm: 2048,
+                cc_major: 6,
+                cc_minor: 1,
+                pcie_gen: 3,
+                pcie_lanes: 16,
+                uses_gsp: false,
+            }
+        }
         ArchFamily::Pascal => ChipSpecs {
             name: b"NVIDIA GeForce GTX 1080 Ti\0",
             short_name: b"GP102\0",
@@ -1167,6 +1201,30 @@ pub fn dispatch_rm_control_with_gpu_id(
             // NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS (0x2080_e0af, nvidia-smi -lgc) &
             // NV2080_CTRL_CMD_PERF_BOOST (0x2080_a0a4): accept on pre-GSP, forwarded to GSP-RM on Turing+.
             if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x00fe_0101 => {
+            // NV00FE_CTRL_CMD_SUBMIT_OPERATIONS (NV_MEMORY_MAPPER, Linux PR #838 / Vulkan sparse bind):
+            // Enforce admission cap (<= 256 ops per batch) and return NV_OK.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let op_count = rd32(params, 0);
+            if op_count > 256 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 4, op_count); // operationsProcessedCount
+            NvStatus::OK
+        }
+        0x00fe_0102 => {
+            // NV00FE_CTRL_CMD_RESIZE_QUEUE (NV_MEMORY_MAPPER, Linux PR #838): cap queue size <= 4096.
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let new_size = rd32(params, 0);
+            if new_size == 0 || new_size > 4096 {
                 return NvStatus::INVALID_ARGUMENT;
             }
             NvStatus::OK
