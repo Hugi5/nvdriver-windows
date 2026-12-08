@@ -1171,6 +1171,79 @@ pub fn dispatch_rm_control_with_gpu_id(
             }
             NvStatus::OK
         }
+        0x0000_0293 => {
+            // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX (Datacenter/Tesla 582.99 / 621.14):
+            // Report full unlocked P2P read/write/atomics (0x7) across all queried GPU pairs.
+            if params.len() < 16 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let a_cnt = rd32(params, 0).min(8) as usize;
+            let b_cnt = rd32(params, 4).min(8) as usize;
+            for i in 0..a_cnt {
+                for j in 0..b_cnt {
+                    let off = 0x48 + (i * 8 + j) * 4;
+                    if off + 4 <= params.len() {
+                        wr32(params, off, 0x0000_0007); // READ | WRITE | ATOMICS unlocked
+                    }
+                }
+            }
+            NvStatus::OK
+        }
+        0x0000_027c | 0x0080_028a => {
+            // NV0000_CTRL_CMD_GPU_SET_PERSISTENT_MODE & TCC/compute mode query (582.99 / 621.14).
+            NvStatus::OK
+        }
+        0x2080_2080 => {
+            // NV2080_CTRL_CMD_PERF_GET_VIRTUAL_PSTATE_INFO (Linux nvdriver PR #797):
+            // For virtual P-state 0x400 (TURBO_BOOST), return GB202/arch boost frequency in kHz.
+            if params.len() < 16 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let vpstate_id = rd32(params, 0);
+            let boost_khz = match identity.map(|id| id.arch_family) {
+                Some(ArchFamily::Volta) => 1_530_000u32,
+                Some(ArchFamily::Hopper) => 1_980_000u32,
+                Some(ArchFamily::Ada) => 2_520_000u32,
+                _ => 2_407_000u32,
+            };
+            let freq = if vpstate_id == 0x400 || vpstate_id == 0x100 {
+                boost_khz
+            } else {
+                boost_khz / 2
+            };
+            wr32(params, 4, 0); // pstate index P0
+            wr32(params, 8, freq);
+            wr32(params, 12, freq);
+            NvStatus::OK
+        }
+        0x2080_2081 | 0x2080_2082 => {
+            // NV2080_CTRL_CMD_PERF_GET/SET_PSTATES20_DATA
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_3003 | 0x2080_3004 | 0x2080_3006 => {
+            // NVLink error info / counters / inband data (582.99 / 621.14 Datacenter)
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_3402 => {
+            // ECC detailed error counts & client-exposed counters (582.99 / 621.14 Datacenter)
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_3701..=0x2080_3703 => {
+            // MIG / GPU Instance partition query & capacity (582.99 / 621.14 Datacenter)
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
         0x2080_e61e => {
             // Wave 27 (Linux nvdriver PR #796): refuse local power-limit mutation on GSP-RM GPUs.
             if identity.is_none_or(|id| id.gsp_firmware.is_some()) {

@@ -2657,6 +2657,32 @@ mod tests {
         let mut lgc = [0u8; 16];
         run_ctrl(&mut srv, gb202, 0x2080_e0af, &mut lgc);
 
+        // Datacenter/Tesla 582.99 + 621.14 + Linux PR #797 controls:
+        // P2P matrix (0x0000_0293), VPState 0x400 (0x2080_2080), NVLink (0x2080_3003), ECC (0x2080_3402), MIG (0x2080_3701)
+        let mut p2p_mat = [0u8; 0x80];
+        p2p_mat[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p2p_mat[4..8].copy_from_slice(&1u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x0000_0293, &mut p2p_mat);
+        assert_eq!(
+            u32::from_le_bytes(p2p_mat[0x48..0x4c].try_into().unwrap()),
+            0x7
+        );
+        let mut vp = [0u8; 16];
+        vp[0..4].copy_from_slice(&0x400u32.to_le_bytes()); // TURBO_BOOST (PR #797)
+        run_ctrl(&mut srv, gb202, 0x2080_2080, &mut vp);
+        assert_eq!(u32::from_le_bytes(vp[8..12].try_into().unwrap()), 2_407_000);
+        for c in [
+            0x0000_027c,
+            0x0080_028a,
+            0x2080_2081,
+            0x2080_3003,
+            0x2080_3402,
+            0x2080_3701,
+        ] {
+            let mut b = [0u8; 16];
+            run_ctrl(&mut srv, gb202, c, &mut b);
+        }
+
         // Linux nvdriver PR #795: 0x2080_1213 returns NV_OK + 0 for fused/out-of-range GPCs
         let mut tpc = [0u8; 8];
         tpc[0..4].copy_from_slice(&11u32.to_le_bytes()); // GB202 fused GPC11
