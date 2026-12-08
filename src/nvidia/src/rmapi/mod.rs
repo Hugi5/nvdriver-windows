@@ -1353,6 +1353,26 @@ pub fn fill_umdriver_private(
     out[UMDRIVERPRIVATE_OFF_ARCH_ID + 8..UMDRIVERPRIVATE_OFF_ARCH_ID + 12]
         .copy_from_slice(&rev_id.to_le_bytes());
 
+    // Live NVML clock telemetry in kHz (verified via REA on `nvml.dll +0x11a8a3..+0x11a8b5`):
+    // +0x00A8 = Graphics/SM clock (kHz), +0x00AC = Memory clock (kHz), +0x00B0 = Video clock (kHz).
+    if out.len() >= 0x00b4 {
+        let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
+                (1_530_000u32, 877_000u32, 1_350_000u32)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
+                (1_980_000u32, 2_619_000u32, 1_650_000u32)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
+                (2_520_000u32, 10_501_000u32, 1_950_000u32)
+            }
+            _ => (2_407_000u32, 14_001_000u32, 1_950_000u32), // GB202 RTX 5090
+        };
+        out[0x00a8..0x00ac].copy_from_slice(&gr_khz.to_le_bytes());
+        out[0x00ac..0x00b0].copy_from_slice(&mem_khz.to_le_bytes());
+        out[0x00b0..0x00b4].copy_from_slice(&vid_khz.to_le_bytes());
+    }
+
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
         // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.

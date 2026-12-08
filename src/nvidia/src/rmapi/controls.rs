@@ -887,9 +887,24 @@ pub fn dispatch_rm_control_with_gpu_id(
         cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS
         | cmd::NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID
         | cmd::NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => NvStatus::OK,
-        cmd::NV0000_CTRL_CMD_GPU_GET_INIT_STATUS | cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
+        cmd::NV0000_CTRL_CMD_GPU_GET_INIT_STATUS => {
+            // 0x0000_021B (`NV0000_CTRL_CMD_GPU_GET_PCI_INFO`, 12 B, verified via REA on `nvml+0x34a05`):
+            // +0x00 gpuId, +0x04 domain (u32), +0x08 bus (u16), +0x0A slot (u16).
             if params.len() >= 12 {
-                wr32(params, 0x04, 0); // status = NV_OK / not draining
+                let req_id = rd32(params, 0);
+                let eff_id = if req_id != 0 { req_id } else { gpu_id };
+                let domain = (eff_id >> 16) & 0xffff;
+                let bus = ((eff_id >> 8) & 0xff) as u16;
+                let slot = (eff_id & 0xff) as u16;
+                wr32(params, 0x04, domain);
+                params[0x08..0x0a].copy_from_slice(&bus.to_le_bytes());
+                params[0x0a..0x0c].copy_from_slice(&slot.to_le_bytes());
+            }
+            NvStatus::OK
+        }
+        cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
+            if params.len() >= 12 {
+                wr32(params, 0x04, 0);
                 wr32(params, 0x08, 0);
             }
             NvStatus::OK
