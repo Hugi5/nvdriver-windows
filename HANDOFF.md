@@ -217,3 +217,29 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
    - Run `tools/capture_stock_baseline.ps1` under stock `621.47` inside the disposable VM to record PnP display state, `nvidia-smi -q`, telemetry CSV, and `vulkaninfo --summary`.
 3. **Wave 15 — Test-Signed `nvdriver_wddm.sys` Live Bring-Up & Side-by-Side Parity Diff:**
    - Run `tools/package_driver.ps1 -Sign` to generate the test-signed `.cat` + `.sys` package, install inside the disposable VM, verify `DriverEntry -> DxgkInitialize -> DxgkDdiStartDevice -> FSP CoT -> GSP-RM Ready -> DWM Desktop` over KDNET, and execute `tools/replay_parity_suite.ps1 -StockBaselineDir <wave14_dir>`.
+
+## Final Live Silicon Polish & Release Gate (`v20.0.16.2167` / `oem243.inf`)
+
+All final live-silicon parity gaps have been closed and verified end-to-end on VFIO-attached RTX 5090 (`GB202`, `PCI\VEN_10DE&DEV_2B85`) with zero BSODs or freezes:
+
+- **Live `nvcuvid.dll` (NVDEC) & `nvEncodeAPI64.dll` (NVENC — Unlimited Concurrent Sessions):**
+  - Fixed `DxgkStartInfo` WDK LUID alignment (`+0x14`) and populated `UMDRIVERPRIVATE + 0xCCAC` -> `cuDeviceGetLuid` returns live RTX 5090 LUID (`st=0`).
+  - Populated compact `0x040D` `UMDRIVERPRIVATE` classlist (`+0xE9/+0xED`, including `0xC96F`, `0xCEB0`, `0xCEB7`, `0xCED0`, `0xCEFA`) and engine presence bitmask (`+0x1C`: `2x NVDEC`, `3x NVENC`, `1x NVJPG`, `1x OFA`).
+  - Added generic PASSIVE_LEVEL user-pointer marshaling for out-of-line `NVL_ESC_RM_CONTROL` (`0x0500_0024`), implemented `KMD_GET_NODE_LIST` (`0x0100_000F`, 8 WDDM nodes), fixed `dxgk_ddi_create_allocation` VidMm SysMem for `nvcuvid.dll` (`hdr_flags == 0x80`) while preserving CUDA `ExistingSysMem`, and wired `KMD_NVENC_QUERY_UNLIMITED_SESSIONS` (`0x0100_0128` -> `1`) + `0x0100_0119` / `0x0100_013F` / `0x0100_0089` to bypass GeForce consumer NVENC session caps.
+  - Fixed `GspLockGuard::acquire` to be 100% IRQL-safe (no `KeDelayExecutionThread` while `state_lock` is held at `DISPATCH_LEVEL`).
+  - **Verified Live:**
+    - `NVDEC H264`: `st=0 supported=1 numNVDECs=2 max=8192x8192`
+    - `NVDEC HEVC`: `st=0 supported=1 numNVDECs=2 max=8192x8192`
+    - `NVDEC AV1`: `st=0 supported=1 numNVDECs=2 max=8192x8192`
+    - `NVENC`: **`10/10` concurrent sessions opened** (`open_rc=0`, `guid_cnt=3` — H.264/HEVC/AV1)
+- **Full `nvidia-smi` / NVML Telemetry:**
+  - Embedded PE `VS_VERSION_INFO` resource via `kernel-wddm/build.rs` -> `KMD Version: 621.67`.
+  - Implemented `NV0000_CTRL_CMD_GPU_GET_PCI_INFO` (`0x0000_021B`, 12 B) -> `Bus-Id: 00000000:06:00.0`.
+  - Populated `UMDRIVERPRIVATE + 0x00A8 / +0x00AC / +0x00B0` (kHz) -> `clocks.gr: 2407 MHz`, `clocks.sm: 2407 MHz`, `clocks.mem: 14001 MHz`, `clocks.video: 1950 MHz`.
+  - **Verified Live:** `28.8C`, `10.72 W / 575 W`, `32607 MiB`, **`nvidia-smi -q` `0 ERR!`**.
+- **Full-Stack Regression Gate on `v20.0.16.2167`:**
+  - `validate_all.ps1`: **6/6 PASS** (`ntoskrnl.exe` 42 + `HAL.dll` 1, `largest_stack: 616 <= 1024`, `simd_instructions: 0`, `FORCE_INTEGRITY` set, 47/47 unit tests).
+  - Windows ML (`verify_all_gpu.ps1`, `NVIDIA_TF32_OVERRIDE=0`): **4/4 PASS** (DXGI, ORT DirectML `31.66 ms`, Inbox WinML `63.29 ms`, ORT CUDA 13 + cuDNN 9 `2.996 ms`, `cos_sim=1.00000000`).
+  - `llama.cpp` CUDA 13.5 (`Qwen4-35B-A3B-UD-Q4_K_XL`, `-ngl 99 -fa on`, `n_ctx=201216`): **`57.58 tok/s`**, **15 CUDA Graphs reused**, **0 reallocs**.
+  - Vulkan 1.4: **`vkCreateInstance=0`, `physical_devices=1`** (RTX 5090).
+  - NVDEC + NVENC: **3/3 codecs (`H.264/HEVC/AV1`) + `10/10` concurrent NVENC sessions**.
