@@ -3130,7 +3130,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
     if context.is_null() {
         return 0;
     }
-    let s = unsafe { &*context.cast::<SyncNotifyCtx>() };
+    let s = unsafe { &mut *context.cast::<SyncNotifyCtx>() };
     if s.data.interrupt_type == 1 {
         let node = s.data.node_ordinal as usize;
         let fence = s.data.submission_fence_id;
@@ -3139,7 +3139,21 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
             if fence <= prev && prev.wrapping_sub(fence) < 0x8000_0000 {
                 return 0;
             }
+            let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+            if sub_max != 0 && fence > sub_max && fence.wrapping_sub(sub_max) < 0x8000_0000 {
+                return 0;
+            }
             LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
+        }
+    } else if s.data.interrupt_type == 2 {
+        // DXGK_INTERRUPT_DMA_PREEMPTED:
+        // +0x08 submission_fence_id = PreemptionFenceId
+        // +0x0c node_ordinal        = LastCompletedFenceId
+        // +0x10 engine_ordinal      = NodeOrdinal
+        let node = s.data.engine_ordinal as usize;
+        if node < 8 {
+            let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+            s.data.node_ordinal = prev;
         }
     }
     let iface = unsafe { &*s.dxgk_interface };
@@ -4010,6 +4024,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
+    if (node_ord as usize) < 8 {
+        LAST_SUBMITTED_NODE_FENCE[node_ord as usize].fetch_max(fence_id, Ordering::AcqRel);
+    }
 
     // Decode pre-encoded 64-bit Blackwell GPFIFO entries from nvcuda64.dll's NVDA private data.
     // CRITICAL: use `dma_buffer_umd_private_data_size` (actual UMD payload copied by dxgkrnl),
@@ -4331,6 +4348,127 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     core::ptr::copy_nonoverlapping(eslice.as_ptr(), gr_uptr as *mut u8, bytes)
                 };
                 unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
+                buf[status_off..status_off + 4].copy_from_slice(&0u32.to_le_bytes());
+                buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                return NtStatus::SUCCESS.raw();
+            }
+        }
+    }
+    // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and
+    // `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) at PASSIVE_LEVEL for D3DKMTEscape callers
+    // (such as `nvml.dll` / `nvidia-smi` / `nvcuda64.dll`).
+    if buf.len() >= 0x50 {
+        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let (esc_cmd, hdr16, status_off) = if eid == 0x0500_002b && buf.len() >= 0x54 {
+            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+            let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+            if (cmd == 0x2080_1802 || cmd == 0x2080_1002) && psize >= 16 {
+                let mut h = [0u8; 16];
+                h.copy_from_slice(&buf[0x44..0x54]);
+                (cmd, h, 0x40usize)
+            } else {
+                (0, [0u8; 16], 0)
+            }
+        } else if eid == 0x0500_0024 && buf.len() >= 0x50 {
+            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+            let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+            let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+            if (cmd == 0x2080_1802 || cmd == 0x2080_1002)
+                && psize >= 16
+                && params_uptr >= 0x10000
+                && params_uptr < 0x0000_7fff_ffff_0000
+            {
+                let mut h = [0u8; 16];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(params_uptr as *const u8, h.as_mut_ptr(), 16)
+                };
+                (cmd, h, 0x4cusize)
+            } else {
+                (0, [0u8; 16], 0)
+            }
+        } else {
+            (0, [0u8; 16], 0)
+        };
+        if esc_cmd == 0x2080_1802 {
+            let cnt = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
+            let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
+            if cnt > 0 && cnt <= 52 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
+                const BUS_V2_SIZE: usize = 4 + 52 * 8;
+                let vp =
+                    unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, BUS_V2_SIZE, NVWIN_POOL_TAG) };
+                if !vp.is_null() {
+                    let vslice =
+                        unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_V2_SIZE) };
+                    vslice.fill(0);
+                    vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            uptr as *const u8,
+                            vslice[4..4 + cnt * 8].as_mut_ptr(),
+                            cnt * 8,
+                        );
+                    }
+                    let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
+                    let rm_st = {
+                        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                        if !ctx.gsp_session.is_null() {
+                            let gsp = unsafe { &mut *ctx.gsp_session };
+                            gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                                .unwrap_or(nv_win_abi::NvStatus::OK)
+                        } else {
+                            nv_win_abi::NvStatus::OK
+                        }
+                    };
+                    for i in 0..cnt {
+                        let base = 4 + i * 8;
+                        let idx = u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
+                        let val =
+                            u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
+                        if idx == 0x00 && val == 0 {
+                            vslice[base + 4..base + 8].copy_from_slice(&3u32.to_le_bytes());
+                        } else if idx == 0x0d && val == 0 {
+                            vslice[base + 4..base + 8]
+                                .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                        } else if idx == 0x0f && val == 0 {
+                            vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
+                        }
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            vslice[4..4 + cnt * 8].as_ptr(),
+                            uptr as *mut u8,
+                            cnt * 8,
+                        );
+                        ExFreePoolWithTag(vp, NVWIN_POOL_TAG);
+                    }
+                    buf[status_off..status_off + 4].copy_from_slice(&rm_st.0.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                    return NtStatus::SUCCESS.raw();
+                }
+            }
+        } else if esc_cmd == 0x2080_1002 {
+            let cnt = u32::from_le_bytes(hdr16[4..8].try_into().unwrap()) as usize;
+            let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
+            if cnt > 0 && cnt <= 32 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
+                let mut entry = [0u8; 28];
+                for i in 0..cnt {
+                    let ea = uptr.wrapping_add((i * 28) as u64);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(ea as *const u8, entry.as_mut_ptr(), 28);
+                    }
+                    let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                    let freq_khz: u32 = match dom {
+                        0x0000_0020 | 0x0000_0040 => 14_000_000,
+                        0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000,
+                        _ => 1_500_000,
+                    };
+                    entry[8..12].copy_from_slice(&freq_khz.to_le_bytes());
+                    entry[12..16].copy_from_slice(&freq_khz.to_le_bytes());
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(entry.as_ptr(), ea as *mut u8, 28);
+                    }
+                }
                 buf[status_off..status_off + 4].copy_from_slice(&0u32.to_le_bytes());
                 buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
                 return NtStatus::SUCCESS.raw();

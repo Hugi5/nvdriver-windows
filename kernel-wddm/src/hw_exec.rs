@@ -2531,8 +2531,8 @@ impl HwExecManager {
             sub_n = k;
         }
         let mut n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
-        if (self.channels[ch_idx].node_ordinal == 0 || self.channels[ch_idx].node_ordinal == 3)
-            && n >= 1
+        if ((self.channels[ch_idx].node_ordinal == 3 && n >= 1)
+            || (self.channels[ch_idx].node_ordinal == 0 && n >= 4))
             && n < 255
         {
             if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
