@@ -1091,6 +1091,86 @@ pub fn dispatch_rm_control_with_gpu_id(
             wr32(params, 4, tpc_mask);
             NvStatus::OK
         }
+        0x2080_1206 => {
+            // NV2080_CTRL_CMD_GR_GET_ZCULL_INFO (40 B = 10 dwords, verified live on GB202):
+            // widthAlignPixels, heightAlignPixels, pixelSquaresByAliquots, aliquotTotal,
+            // zcullRegionByteMultiplier, zcullRegionHeaderSize, zcullSubregionHeaderSize,
+            // subregionCount, subregionWidthAlignPixels, subregionHeightAlignPixels.
+            if params.len() < 40 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            const GB202_ZCULL_INFO: [u32; 10] = [
+                0x550, 0x20, 0x2a80, 0x1400, 0x160, 0x180, 0x900, 0x10, 0x550, 0x40,
+            ];
+            for (i, &v) in GB202_ZCULL_INFO.iter().enumerate() {
+                wr32(params, i * 4, v);
+            }
+            NvStatus::OK
+        }
+        0x2080_1207 => {
+            // NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND (24 B): { hClient, hChannel, vMemPtr: u64, zcullMode, pad }.
+            if params.len() < 24 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let zcull_mode = rd32(params, 0x10);
+            if zcull_mode > 3 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_1208 => {
+            // NV2080_CTRL_CMD_GR_SET_CTXSW_ZCULL_MODE (12 B)
+            if params.len() < 12 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_9009 => {
+            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS (8 B, verified live on GB202: [0x0, 0xd])
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0);
+            wr32(params, 4, 0x0d); // GPC | SYS | MCLK
+            NvStatus::OK
+        }
+        0x2080_9064 => {
+            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO (0x208 B, used by nvml.dll)
+            if params.len() < 0x18 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let count = rd32(params, 4).min(16) as usize;
+            let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
+                Some(ArchFamily::Volta) => (1_530_000u32, 877_000u32, 1_350_000u32),
+                Some(ArchFamily::Hopper) => (1_980_000u32, 2_619_000u32, 1_650_000u32),
+                Some(ArchFamily::Ada) => (2_520_000u32, 10_501_000u32, 1_950_000u32),
+                _ => (2_407_000u32, 14_001_000u32, 1_950_000u32),
+            };
+            for i in 0..count {
+                let base = 8 + i * 0x18;
+                if base + 0x18 > params.len() {
+                    break;
+                }
+                let dom = rd32(params, base);
+                let freq = match dom {
+                    0x01 | 0x04 => gr_khz,
+                    0x08 => mem_khz,
+                    _ => vid_khz,
+                };
+                wr32(params, base + 4, 1);
+                wr32(params, base + 8, freq);
+                wr32(params, base + 12, freq);
+            }
+            NvStatus::OK
+        }
+        0x2080_e0af | 0x2080_a0a4 => {
+            // NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS (0x2080_e0af, nvidia-smi -lgc) &
+            // NV2080_CTRL_CMD_PERF_BOOST (0x2080_a0a4): accept on pre-GSP, forwarded to GSP-RM on Turing+.
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
         0x2080_e61e => {
             // Wave 27 (Linux nvdriver PR #796): refuse local power-limit mutation on GSP-RM GPUs.
             if identity.is_none_or(|id| id.gsp_firmware.is_some()) {

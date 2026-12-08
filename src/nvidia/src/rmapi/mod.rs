@@ -2631,6 +2631,32 @@ mod tests {
             32 * 1024 * 1024
         );
 
+        // ZCull (0x2080_1206/1207/1208), Clock (0x2080_1001/9009/9064), and Perf/LGC (0x2080_e0af)
+        let mut zinfo = [0u8; 40];
+        run_ctrl(&mut srv, gb202, 0x2080_1206, &mut zinfo);
+        assert_eq!(u32::from_le_bytes(zinfo[0..4].try_into().unwrap()), 0x550);
+        let mut zbind = [0u8; 24];
+        zbind[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // SEPARATE_BUFFER
+        run_ctrl(&mut srv, gb202, 0x2080_1207, &mut zbind);
+        let mut clk_dom = [0u8; 8];
+        run_ctrl(&mut srv, gb202, 0x2080_1001, &mut clk_dom);
+        assert_ne!(u32::from_le_bytes(clk_dom[0..4].try_into().unwrap()), 0);
+        let mut clk_pub = [0u8; 0x208];
+        clk_pub[4..8].copy_from_slice(&2u32.to_le_bytes());
+        clk_pub[8..12].copy_from_slice(&1u32.to_le_bytes()); // GPC
+        clk_pub[32..36].copy_from_slice(&8u32.to_le_bytes()); // MCLK
+        run_ctrl(&mut srv, gb202, 0x2080_9064, &mut clk_pub);
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[16..20].try_into().unwrap()),
+            2_407_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[40..44].try_into().unwrap()),
+            14_001_000
+        );
+        let mut lgc = [0u8; 16];
+        run_ctrl(&mut srv, gb202, 0x2080_e0af, &mut lgc);
+
         // Linux nvdriver PR #795: 0x2080_1213 returns NV_OK + 0 for fused/out-of-range GPCs
         let mut tpc = [0u8; 8];
         tpc[0..4].copy_from_slice(&11u32.to_le_bytes()); // GB202 fused GPC11

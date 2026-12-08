@@ -78,6 +78,7 @@ const CLASS_FERMI_TWOD_A: u32 = 0x902d;
 const CTRL_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
 const CTRL_STATIC_KGR_GET_CTX_BUFS: u32 = 0x2080_0a32;
 const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
+const CTRL_GR_CTXSW_ZCULL_BIND: u32 = 0x2080_1207;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
 const CTRL_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
 const CTRL_CHAN_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
@@ -782,6 +783,33 @@ impl HwExecManager {
             u64::from(wfi_hi),
         );
         (Some(main_dma), patch_dma, main_va, patch_va.unwrap_or(0))
+    }
+
+    /// Binds a separate ZCull context-switch buffer to a promoted GR0 channel via
+    /// `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (`0x2080_1207`, `zcullMode = 2` `SEPARATE_BUFFER`).
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub unsafe fn bind_gr_zcull_ctx(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        chan_h: u32,
+        zcull_va: u64,
+    ) -> Result<NvStatus, NvStatus> {
+        let client = gsp.static_info.internal_client;
+        let subdev = gsp.static_info.internal_subdevice;
+        zero_slice(&mut self.rpc_buf[..24]);
+        self.rpc_buf[0x00..0x04].copy_from_slice(&client.to_le_bytes());
+        self.rpc_buf[0x04..0x08].copy_from_slice(&chan_h.to_le_bytes());
+        self.rpc_buf[0x08..0x10].copy_from_slice(&zcull_va.to_le_bytes());
+        self.rpc_buf[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // SEPARATE_BUFFER
+        gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdev,
+            CTRL_GR_CTXSW_ZCULL_BIND,
+            &mut self.rpc_buf[..24],
+        )
     }
 
     /// Promotes a sibling `GR0` TSG channel (`k = 1..7`) reusing the TSG's shared `MAIN`/`PATCH`/global
