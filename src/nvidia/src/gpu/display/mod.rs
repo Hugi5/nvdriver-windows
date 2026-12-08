@@ -344,4 +344,30 @@ mod tests {
         let sum: u8 = edid.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         assert_eq!(sum, 0);
     }
+
+    #[test]
+    fn wave28_pr828_edid12_standard_timing_aspect_ratio() {
+        // 0x81 = (129 + 31) * 8 = 1280px wide, aspect=0, refresh=0 -> 60 Hz
+        assert_eq!(
+            dcb::decode_edid_standard_timing(0x81, 0x00, 1, 2),
+            Some((1280, 1280, 60))
+        );
+        assert_eq!(
+            dcb::decode_edid_standard_timing(0x81, 0x00, 1, 3),
+            Some((1280, 800, 60))
+        );
+        assert_eq!(
+            dcb::decode_edid_standard_timing(0x81, 0x40, 1, 3),
+            Some((1280, 960, 60))
+        );
+        assert_eq!(
+            dcb::decode_edid_standard_timing(0x81, 0x80, 1, 3),
+            Some((1280, 1024, 60))
+        );
+        assert_eq!(
+            dcb::decode_edid_standard_timing(0x81, 0xc0, 1, 4),
+            Some((1280, 720, 60))
+        );
+        assert_eq!(dcb::decode_edid_standard_timing(0x01, 0x01, 1, 3), None);
+    }
 }

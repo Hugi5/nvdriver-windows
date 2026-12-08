@@ -1404,13 +1404,13 @@ pub fn fill_umdriver_private(
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
-                    0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
-                    0x02 => 18,                           // RAM_TYPE = GDDR7
-                    0x05 => 512,                          // BUS_WIDTH
-                    0x06 => 16,                           // PARTITION_COUNT
-                    0x07 => 256,                          // RAM_CFG_STRAP
-                    0x10 => 96 * 1024 * 1024,             // L2_CACHE_SIZE (96 MiB)
-                    0x15 => 16,                           // FBP_COUNT
+                    0x00 | 0x01 | 0x07 | 0x13 | 0x26 => vram_kb, // RAM_SIZE (0x07) / HEAP_SIZE (0x13) / USABLE_SIZE (KiB)
+                    0x02 => 18,                                  // RAM_TYPE = GDDR7
+                    0x03 => 256,                                 // RAM_CFG_STRAP
+                    0x05 => 512,                                 // BUS_WIDTH
+                    0x06 => 16,                                  // PARTITION_COUNT
+                    0x10 => 96 * 1024 * 1024,                    // L2_CACHE_SIZE (96 MiB)
+                    0x15 => 16,                                  // FBP_COUNT
                     _ => 0,
                 };
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
@@ -2612,9 +2612,10 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(gsp_gv100), 0);
 
-        let mut fb_gv100 = [0u8; 4 + 8];
-        fb_gv100[0..4].copy_from_slice(&1u32.to_le_bytes());
-        fb_gv100[4..8].copy_from_slice(&0x07u32.to_le_bytes()); // bus width
+        let mut fb_gv100 = [0u8; 4 + 16];
+        fb_gv100[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fb_gv100[4..8].copy_from_slice(&0x05u32.to_le_bytes()); // BUS_WIDTH
+        fb_gv100[12..16].copy_from_slice(&0x07u32.to_le_bytes()); // RAM_SIZE (KiB, PR #824)
         run_ctrl(
             &mut srv,
             gv100,
@@ -2625,6 +2626,19 @@ mod tests {
             u32::from_le_bytes(fb_gv100[8..12].try_into().unwrap()),
             4096
         );
+        assert_eq!(
+            u32::from_le_bytes(fb_gv100[16..20].try_into().unwrap()),
+            32 * 1024 * 1024
+        );
+
+        // Linux nvdriver PR #795: 0x2080_1213 returns NV_OK + 0 for fused/out-of-range GPCs
+        let mut tpc = [0u8; 8];
+        tpc[0..4].copy_from_slice(&11u32.to_le_bytes()); // GB202 fused GPC11
+        run_ctrl(&mut srv, gb202, 0x2080_1213, &mut tpc);
+        assert_eq!(u32::from_le_bytes(tpc[4..8].try_into().unwrap()), 0);
+        tpc[0..4].copy_from_slice(&0u32.to_le_bytes()); // active GPC0
+        run_ctrl(&mut srv, gb202, 0x2080_1213, &mut tpc);
+        assert_eq!(u32::from_le_bytes(tpc[4..8].try_into().unwrap()), 0x00ff);
 
         let mut therm = [0u8; 8];
         run_ctrl(

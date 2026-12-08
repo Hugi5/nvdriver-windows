@@ -313,7 +313,6 @@ impl GspRuntimeSession {
         payload: &[u8],
     ) -> Result<u32, NvStatus> {
         let seq = self.rpc_seq;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         let rpc = RpcHeader::request(function, payload.len() as u32, seq, 0);
         let (total, pages) = pack_message_620(
             &mut self.scratch,
@@ -325,6 +324,8 @@ impl GspRuntimeSession {
         )
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         self.enqueue_scratch_cmdq(bar0, total, pages)?;
+        // Linux nvdriver PR #791: advance rpc_seq only after publication succeeds.
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         Ok(seq)
     }
 
@@ -1337,8 +1338,17 @@ impl GspRuntimeSession {
             gpu_phys_io_addr: 0,
             nv_domain_bus_device_func: u64::from((pci_bus & 0xff) << 8),
             max_user_va: 0x0000_7fff_ffff_0000,
-            pci_config_mirror_base: pci_cfg_base,
-            pci_config_mirror_size: 0x1000,
+            // Linux nvdriver PR #776: GB202..GB207 uses (0x92000, 0x1000); keep Rubin (arch 0x1c) at (0, 0).
+            pci_config_mirror_base: if ((bar0.read32(0) >> 24) & 0x1f) == 0x1c {
+                0
+            } else {
+                pci_cfg_base
+            },
+            pci_config_mirror_size: if ((bar0.read32(0) >> 24) & 0x1f) == 0x1c {
+                0
+            } else {
+                0x1000
+            },
             pci_vendor_device_id: (0x2b85 << 16) | 0x10de,
             pci_sub_id: (0x1761 << 16) | 0x19da,
             pci_rev_id: 0xa1,
@@ -1728,7 +1738,6 @@ impl GspRuntimeSession {
         let start_seq = self.rpc_seq;
         let first_take = len.min(MAX_CHUNK);
         let first_seq = self.rpc_seq;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         let first_hdr = RpcHeader::request(function, first_take as u32, first_seq, 0);
         let (total, pages) = pack_rpc_chunk_620(
             &mut self.scratch,
@@ -1739,12 +1748,12 @@ impl GspRuntimeSession {
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let mut bar0_opt = bar0;
         self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), total, pages)?;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
 
         let mut off = first_take;
         while off < len {
             let take = (len - off).min(MAX_CHUNK);
             let cseq = self.rpc_seq;
-            self.rpc_seq = self.rpc_seq.wrapping_add(1);
             let chdr = RpcHeader::request(func::CONTINUATION_RECORD, take as u32, cseq, 0);
             let (ctotal, cpages) = pack_rpc_chunk_620(
                 &mut self.scratch,
@@ -1754,6 +1763,7 @@ impl GspRuntimeSession {
             )
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), ctotal, cpages)?;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
             off += take;
         }
         Ok(start_seq)

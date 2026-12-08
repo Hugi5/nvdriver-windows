@@ -513,11 +513,10 @@ fn handle_fb_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
-            0x00 => specs.vram_mb * 1024, // RAM_SIZE (KiB)
-            0x01 => specs.vram_mb * 1024, // TOTAL_RAM_SIZE (KiB)
-            0x02 => specs.vram_mb * 1024, // HEAP_SIZE (KiB)
-            0x07 => specs.bus_width_bits, // BUS_WIDTH
-            0x09 => specs.vram_mb * 1024, // BAR1_SIZE (KiB, Resizable BAR unlocked!)
+            // Linux nvdriver PR #824: NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0x07) is physical VRAM KiB,
+            // BUS_WIDTH is 0x05, HEAP_SIZE is 0x13. Keep 0x00..0x02/0x09 aliases for legacy callers.
+            0x00 | 0x01 | 0x02 | 0x07 | 0x09 | 0x13 => specs.vram_mb * 1024,
+            0x05 => specs.bus_width_bits, // BUS_WIDTH
             _ => 0,
         };
         wr32(params, base + 4, val);
@@ -1072,22 +1071,22 @@ pub fn dispatch_rm_control_with_gpu_id(
         // NV0090 (KERNEL_GRAPHICS_CONTEXT) controls queried by nvoglv64.dll during vkCreateDevice
         // (e.g. 0x0090_010B = set/configure graphics context property, 4-byte param).
         0x0090_0100..=0x0090_01ff => NvStatus::OK,
-        0x2080_122b | 0x2080_0138 => {
+        0x2080_1213 | 0x2080_122b | 0x2080_0138 => {
             // Wave 27 (Linux nvdriver PR #795): physical GPC ID -> TPC mask lookup.
+            // Stock non-MIG path returns NV_OK with mask 0 for fused or out-of-range physical GPCs.
             if params.len() < 8 {
                 return NvStatus::INVALID_ARGUMENT;
             }
             let phys_gpc_id = rd32(params, 0);
-            let max_gpcs: u32 = match identity.map(|id| id.arch_family) {
-                Some(ArchFamily::Blackwell2 | ArchFamily::Ada | ArchFamily::Hopper) => 12,
-                _ => 6,
+            let active_gpc_mask: u32 = match identity.map(|id| id.arch_family) {
+                Some(ArchFamily::Blackwell2) => 0x07ff, // GB202: 11 active GPCs (GPC11 floorswept)
+                Some(ArchFamily::Ada | ArchFamily::Hopper) => 0x0fff,
+                _ => 0x003f,
             };
-            if phys_gpc_id >= max_gpcs {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            let tpc_mask: u32 = match identity.map(|id| id.arch_family) {
-                Some(ArchFamily::Blackwell2) if phys_gpc_id >= 11 => 0x0000,
-                _ => 0x00ff,
+            let tpc_mask: u32 = if phys_gpc_id < 32 && ((active_gpc_mask >> phys_gpc_id) & 1) != 0 {
+                0x00ff
+            } else {
+                0
             };
             wr32(params, 4, tpc_mask);
             NvStatus::OK
