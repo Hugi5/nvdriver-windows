@@ -18,18 +18,14 @@ pub(crate) struct GspLockGuard<'a> {
 impl<'a> GspLockGuard<'a> {
     #[inline(never)]
     pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
-        let mut spins = 0u32;
         while lock
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            spins = spins.wrapping_add(1);
-            if (spins & 0x3f) == 0 {
-                let interval: i64 = -1_000; // 100 us yield at PASSIVE_LEVEL
-                unsafe { KeDelayExecutionThread(0, 0, &interval) };
-            } else {
-                unsafe { crate::nt::KeStallExecutionProcessor(5) };
-            }
+            // IRQL-safe spin (called at both PASSIVE_LEVEL and DISPATCH_LEVEL):
+            // never call KeDelayExecutionThread while state_lock may be held at DISPATCH_LEVEL.
+            unsafe { crate::nt::KeStallExecutionProcessor(5) };
+            core::hint::spin_loop();
         }
         Self { lock }
     }
@@ -2828,7 +2824,12 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
                 let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
-                is_nvdx = sub_magic == 0x4e56_4458 || sub_magic == 0x4e56_474c; // "NVDX" (D3D12/DXGI) or "NVGL" (Vulkan/OpenGL)
+                let hdr_flags = u32::from_le_bytes(pdata[0x10..0x14].try_into().unwrap());
+                // "NVDX" (D3D12/DXGI), "NVGL" (Vulkan/OpenGL), or "NV**" with hdr_flags==0x80
+                // (`nvcuvid.dll` +0x6ecb VidMm-backed SysMem with pSystemMem==NULL).
+                is_nvdx = sub_magic == 0x4e56_4458
+                    || sub_magic == 0x4e56_474c
+                    || (sub_magic == 0x4e56_2a2a && hdr_flags == 0x80);
                 let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
                 let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
                 let is_nvgl = sub_magic == 0x4e56_474c;
@@ -4484,6 +4485,80 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 buf[status_off..status_off + 4].copy_from_slice(&0u32.to_le_bytes());
                 buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
                 return NtStatus::SUCCESS.raw();
+            }
+        }
+    }
+    // Generic PASSIVE_LEVEL user-pointer marshaling for out-of-line `NVL_ESC_RM_CONTROL`
+    // (`0x0500_0024`, used by `nvEncodeAPI64.dll`, `nvcuvid.dll`, and legacy RM clients):
+    // bounce `params` into an inline `0x0500_002b` buffer so live GSP-RM + local RM controls work.
+    if buf.len() >= 0x50 {
+        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        if eid == 0x0500_0024 {
+            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+            let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+            let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+            let uptr_ok =
+                psize == 0 || (params_uptr >= 0x10000 && params_uptr < 0x0000_7fff_ffff_0000);
+            if psize <= 65536 && uptr_ok {
+                let total = 0x44 + psize;
+                let bp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, total, NVWIN_POOL_TAG) };
+                if !bp.is_null() {
+                    let bslice = unsafe { core::slice::from_raw_parts_mut(bp.cast::<u8>(), total) };
+                    bslice[0..0x30].copy_from_slice(&buf[0..0x30]);
+                    bslice[0x08..0x0c].copy_from_slice(&(total as u32).to_le_bytes());
+                    bslice[0x10..0x14].copy_from_slice(&0x0500_002bu32.to_le_bytes());
+                    bslice[0x30..0x34].copy_from_slice(&h_client.to_le_bytes());
+                    bslice[0x34..0x38].copy_from_slice(&h_object.to_le_bytes());
+                    bslice[0x38..0x3c].copy_from_slice(&cmd.to_le_bytes());
+                    bslice[0x3c..0x40].copy_from_slice(&(psize as u32).to_le_bytes());
+                    bslice[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+                    if psize > 0 {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                params_uptr as *const u8,
+                                bslice[0x44..total].as_mut_ptr(),
+                                psize,
+                            );
+                        }
+                    }
+                    let res = {
+                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                        if !ctx.gsp_session.is_null() {
+                            let gsp = unsafe { &mut *ctx.gsp_session };
+                            unsafe {
+                                gsp.dispatch_escape(
+                                    &mut ctx.bar0_map,
+                                    &mut ctx.rm_server,
+                                    ctx.adapter.identity,
+                                    bslice,
+                                )
+                            }
+                        } else {
+                            dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, bslice)
+                        }
+                    };
+                    if psize > 0 {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                bslice[0x44..total].as_ptr(),
+                                params_uptr as *mut u8,
+                                psize,
+                            );
+                        }
+                    }
+                    let rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
+                    let esc_st = u32::from_le_bytes(bslice[0x2c..0x30].try_into().unwrap());
+                    buf[0x4c..0x50].copy_from_slice(&rm_st.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&esc_st.to_le_bytes());
+                    unsafe { ExFreePoolWithTag(bp, NVWIN_POOL_TAG) };
+                    return match res {
+                        Ok(_) => NtStatus::SUCCESS.raw(),
+                        Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
+                    };
+                }
             }
         }
     }

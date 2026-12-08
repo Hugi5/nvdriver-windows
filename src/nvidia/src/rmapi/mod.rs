@@ -833,6 +833,39 @@ impl RmServer {
                 payload[0..8].copy_from_slice(&cookie.to_le_bytes());
                 Ok(())
             }
+            // 0x0100_000f: KMD_GET_NODE_LIST (0x31c B total, 0x2ec B payload, used by `nvcuvid.dll` +0x6a6f).
+            // Layout: payload[i*24..] = { engine_type: u32, reserved: u32, flags: u32, ... }, payload[0x2e8..0x2ec] = node_count.
+            0x0100_000f => {
+                if payload.len() >= 0x2ec {
+                    // 1=3D/GR0, 11=CE/Copy, 19..21=NVENC0..2, 26/31=NVDEC0..1, 22=OFA0
+                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
+                    payload[..0x2ec].fill(0);
+                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
+                        let off = i * 24;
+                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
+                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
+                }
+                Ok(())
+            }
+            // 0x0100_0128: KMD_NVENC_QUERY_UNLIMITED_SESSIONS (0x31 B, 1-byte bool at +0x30).
+            // Always return 1 (unlocked: bypasses GeForce consumer concurrent NVENC session cap).
+            0x0100_0128 => {
+                if !payload.is_empty() {
+                    payload[0] = 1;
+                }
+                Ok(())
+            }
+            // 0x0100_0119: KMD_NVENC_SESSION_RESERVE (0x38 B) / 0x0100_013f: KMD_NVENC_SESSION_RELEASE (0x44 B)
+            // / 0x0100_0089: KMD_VIDEO_CTX_INIT (0x34 B).
+            0x0100_0119 => {
+                if payload.len() >= 4 {
+                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                }
+                Ok(())
+            }
+            0x0100_013f | 0x0100_0089 => Ok(()),
             // 0x0100_0021: KMD_QUERY_RESET_COUNT (0x38 B, 8-byte payload {is_lost=0, reset_count=0}).
             0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
                 payload.fill(0);
@@ -976,6 +1009,29 @@ impl RmServer {
                     payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
                 }
             }
+            0x0100_000f => {
+                if payload.len() >= 0x2ec {
+                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
+                    payload[..0x2ec].fill(0);
+                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
+                        let off = i * 24;
+                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
+                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
+                }
+            }
+            0x0100_0128 => {
+                if !payload.is_empty() {
+                    payload[0] = 1;
+                }
+            }
+            0x0100_0119 => {
+                if payload.len() >= 4 {
+                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            0x0100_013f | 0x0100_0089 => {}
             0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
                 payload.fill(0);
             }
@@ -1209,10 +1265,51 @@ pub fn fill_umdriver_private(
     // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
     if out.len() == UMDRIVERPRIVATE_COMPACT_SIZE {
         out.fill(0);
+        out[0x00..0x04].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        out[0x04..0x08].copy_from_slice(&UMDRIVERPRIVATE_VERSION_1_4.to_le_bytes());
+        out[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_COMPACT_SIZE as u32).to_le_bytes());
+        out[0x0C..0x10].copy_from_slice(&NVL_ESC_KMD_SIGNATURE.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+        // Engine presence bitmask at +0x1C (parsed by nvcuvid.dll +0x35ff3..+0x36170):
+        // bits 0x13..0x14 = 2x NVDEC, bits 0x1B..0x1D = 3x NVENC, bit 0x2B = NVJPG0, bit 0x33 = OFA0.
+        const GB202_ENGINE_MASK_LO: u64 = (1u64 << 0x13)
+            | (1u64 << 0x14)
+            | (1u64 << 0x1b)
+            | (1u64 << 0x1c)
+            | (1u64 << 0x1d)
+            | (1u64 << 0x2b)
+            | (1u64 << 0x33);
+        out[0x1c..0x24].copy_from_slice(&GB202_ENGINE_MASK_LO.to_le_bytes());
         out[0x34..0x38].copy_from_slice(&pci_dev_id.to_le_bytes());
         out[0x38..0x3c].copy_from_slice(&arch_id.to_le_bytes());
         out[0x3c..0x40].copy_from_slice(&impl_id.to_le_bytes());
+        // Compact 0x040D UMDRIVERPRIVATE class list parsed by `nvcuvid.dll` (`+0x3424`/`+0x35a00`)
+        // for both `cuvidGetDecoderCaps` (NVDEC) and `nvEncodeAPI64.dll` (NVENC):
+        // `+0xE9` = class count, `+0xED..` = RM class IDs.
+        const COMPACT_CLASSES: [u32; 17] = [
+            0x0000_0080, // NV01_DEVICE_0
+            0x0000_2080, // NV20_SUBDEVICE_0
+            0x0000_90f1, // FERMI_VASPACE_A
+            0x0000_503b, // NV50_P2P (unlocked)
+            0x0000_a0bc, // NVENC_SW_SESSION (unlocked)
+            0x0000_c96f, // HOPPER_CHANNEL_GPFIFO_A (sets [rbx+88h] in nvcuvid+0x35cf6)
+            0x0000_ca6f, // BLACKWELL_CHANNEL_GPFIFO_B
+            0x0000_cab5, // BLACKWELL_DMA_COPY_B
+            0x0000_cd97, // BLACKWELL_A (3D)
+            0x0000_cec0, // BLACKWELL_COMPUTE_B
+            0x0000_ceb0, // BLACKWELL_NVDEC (GB202)
+            0x0000_ceb7, // BLACKWELL_NVENC (GB202)
+            0x0000_ced0, // BLACKWELL_NVJPG (GB202)
+            0x0000_cefa, // BLACKWELL_OFA (GB202)
+            0x0000_cdb0, // ADA_NVDEC fallback
+            0x0000_c9b7, // ADA_NVENC fallback
+            0x0000_cdfa, // ADA_OFA fallback
+        ];
+        out[0x00e9..0x00ed].copy_from_slice(&(COMPACT_CLASSES.len() as u32).to_le_bytes());
+        for (i, &cls) in COMPACT_CLASSES.iter().enumerate() {
+            let off = 0x00ed + i * 4;
+            out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
+        }
         return Ok(());
     }
 
