@@ -6,7 +6,7 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ## 0a. Latest Status (2026-12-07 - Waves 21-27 Full-Stack Vulkan 1.4, OpenGL 4.6, D3D12 3D, D3D11 Compute+3D, NVML, CUDA/WinML/strata & Linux PR Parity COMPLETE `[H]`)
 
-- **Current Driver Build:** `nvdriver_wddm.sys` **`v20.0.16.2147`** (`oem223.inf`, `6/6` validation gates PASS, `largest_stack = 616`, `simd_instructions = 0`, `47/47` unit tests PASS).
+- **Current Driver Build:** `nvdriver_wddm.sys` **`v20.0.16.2155`** (`oem223.inf`, `6/6` validation gates PASS, `largest_stack = 616`, `simd_instructions = 0`, `47/47` unit tests PASS).
 - **Live RTX 5090 Verified Workloads:**
   - **Vulkan 1.4 & OpenGL 4.6:** `vkEnumeratePhysicalDevices` (`1` RTX 5090), `vkCreateDevice`, `vkCmdFillBuffer` DMA readback, offscreen RenderPass clear + readback, and OpenGL `4.6.0 NVIDIA 621.01` FBO + GLSL 460 triangle draw.
   - **Direct3D 12 3D & Direct3D 11:** D3D12 VS/PS/CBV/RTV/Copy/Readback (`bg=[64,127,191,255]`, `tri=[255,127,64,255]`), D3D11 `FL 11_1` Compute (`cs_5_0`: `7,10,13,16`) + 3D Graphics (`bg=[64,127,191,255]`, `tri=[255,127,64,255]`).

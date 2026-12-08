@@ -2283,6 +2283,10 @@ impl GspRuntimeSession {
                                             if idx == 0x0d && val == 0 {
                                                 params[base + 4..base + 8]
                                                     .copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                                            } else if idx == 0x0f && val == 0 {
+                                                let pci_bus = (rm_server.gpu_id() >> 8) & 0xff;
+                                                params[base + 4..base + 8]
+                                                    .copy_from_slice(&pci_bus.to_le_bytes());
                                             }
                                         }
                                     }

@@ -28,3 +28,19 @@
 6. **Direct3D 12 3D Graphics & Direct3D 11 Compute + 3D Graphics:** D3D12 VS/PS/CBV/RTV/Copy/Readback (`bg=[64,127,191,255]`, `tri=[255,127,64,255]`), D3D11 `FL 11_1` Compute Shader `cs_5_0` (`vals[0..3]=7,10,13,16`), D3D11 VS/PS/CBV/RTV/Readback (`bg=[64,127,191,255]`, `tri=[255,127,64,255]`) — **PASS `[H]`**.
 7. **Video Engines & Unlocks:** Blackwell NVENC/NVDEC/OFA/NVJPG classes exposed in `UMDRIVERPRIVATE` + `CLASSLIST_V2`, `NVENC_SESSIONS_UNLIMITED = 0xFFFF`, `P2P_CAPS_UNLOCKED_MASK`, unprivileged profiling, and `video_falcon` unlimited session tests — **PASS `[H]`/`[S]`**.
 8. **`tools/validate_all.ps1`:** **6/6 PASS** (`163,840`-`164,864` B, `largest_stack = 616 <= 1024`, `simd_instructions = 0`, `ntoskrnl.exe` + `HAL.dll` only, `FORCE_INTEGRITY` set).
+
+## Final Release Polish & Verification (`v20.0.16.2155` / `oem231.inf`)
+
+- **Embedded `VS_VERSION_INFO` PE Resource (`kernel-wddm/build.rs`)**: Compiled via Windows Kit `rc.exe` (`20.0.16.2155`) so `dxgkrnl` `KMTQAITYPE_KMD_DRIVER_VERSION` (`0x31`) reports `20.0.16.2155` and `nvidia-smi` / NVML formats **`KMD Version: 621.55`** and **`Driver Version: 621.55`** (eliminating `000.0`).
+- **D3DKMTEscape Pointer Marshaling & IRQL Discipline (`kernel-wddm/src/dxgk.rs`, `gsp_session.rs`)**:
+  - Added PASSIVE_LEVEL user-pointer marshaling for `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) in `dxgk_ddi_escape`, preserving the strict `state_lock (DISPATCH_LEVEL) -> gsp_lock` lock hierarchy.
+  - Added `idx 0x0f` (`BUS_NUMBER`) fallback patch on `0x2080_1823` (`BUS_GET_INFO_V2`) in `gsp_session.rs`.
+  - Updated `LAST_SUBMITTED_NODE_FENCE` in `dxgk_ddi_submit_command_virtual` and serialized `DMA_PREEMPTED` (`interrupt_type == 2`) `LastCompletedFenceId` refresh at DIRQL in `sync_notify_dma_completed`.
+  - Scoped Node 0 GB202 SLM injection in `hw_exec.rs` to `n >= 4` at `ins = 3` (never before UMD subchannel-binding preambles).
+- **Live Silicon Verification on `v20.0.16.2155` (RTX 5090 `GB202`, `Status = OK`)**:
+  - `.	oolsalidate_all.ps1`: **6/6 PASS** (`largest_stack = 616 <= 1024`, `simd_instructions = 0`, `ntoskrnl.exe` 42 + `HAL.dll` 1, `FORCE_INTEGRITY` set, `47/47` Rust unit tests + `7/7` PE gate self-tests).
+  - `nvidia-smi` / `nvidia-smi -q`: **`KMD Version: 621.55`**, **`0 ERR!`**, live temp (`29C`), live power (`11W / 575W`), live VRAM (`32607 MiB`).
+  - Windows ML (`verify_all_gpu.ps1`, `NVIDIA_TF32_OVERRIDE=0`): **4/4 ALL STAGE 3 GPU VERIFICATION CHECKS PASSED** (DXGI RTX 5090, DirectML EP `31.6 ms` `cos_sim=1.00000000`, Inbox WinML `63.2 ms` `max_abs_err=1.43e-06`, CUDA EP `2.949 ms` `546` nodes).
+  - `llama.cpp` CUDA 13.5 (`Qwen4-35B-A3B-UD-Q4_K_XL`, `sm_120`, FlashAttention, CUDA Graphs): **PASS** (`56.90 tok/s`, **22 CUDA Graphs reused**, coherent output).
+  - Vulkan 1.4 (`vkEnumeratePhysicalDevices`): **PASS** (`1` RTX 5090 physical device).
+  - Previously verified on R620 series (`v20.0.16.2147` / `v0.5.7.187`): `strata` (`104.4 tok/s`, `/health` + `/v1/chat/completions` HTTP 200), OpenGL 4.6 (`4.6.0 NVIDIA 621.01`, GLSL 460 FBO triangle), D3D12 3D Graphics, D3D11 Compute + 3D Graphics.
