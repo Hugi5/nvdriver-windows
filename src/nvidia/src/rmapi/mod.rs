@@ -1404,13 +1404,13 @@ pub fn fill_umdriver_private(
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
-                    0x00 | 0x01 | 0x07 | 0x13 | 0x26 => vram_kb, // RAM_SIZE (0x07) / HEAP_SIZE (0x13) / USABLE_SIZE (KiB)
-                    0x02 => 18,                                  // RAM_TYPE = GDDR7
-                    0x03 => 256,                                 // RAM_CFG_STRAP
-                    0x05 => 512,                                 // BUS_WIDTH
-                    0x06 => 16,                                  // PARTITION_COUNT
-                    0x10 => 96 * 1024 * 1024,                    // L2_CACHE_SIZE (96 MiB)
-                    0x15 => 16,                                  // FBP_COUNT
+                    0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
+                    0x02 => 18,                           // RAM_TYPE = GDDR7
+                    0x05 => 512,                          // BUS_WIDTH
+                    0x06 => 16,                           // PARTITION_COUNT
+                    0x07 => 256, // RAM_CFG_STRAP (required by D3D12/WinML UMD)
+                    0x10 => 96 * 1024 * 1024, // L2_CACHE_SIZE (96 MiB)
+                    0x15 => 16,  // FBP_COUNT
                     _ => 0,
                 };
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
