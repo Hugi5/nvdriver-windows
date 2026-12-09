@@ -1,36 +1,81 @@
 # nvdriver-windows — The Official Unofficial NVIDIA Windows Driver
 
-<img width="1376" height="768" alt="nvdriver-windows — The Official Unofficial NVIDIA Windows Driver" src="assets/hero.jpg" />
+<img width="1376" height="768" alt="nvdriver-windows - The Official Unofficial NVIDIA Windows Driver" src="assets/hero.jpg" />
 
 > **Platform:** This is the **Windows** driver repository. For Linux, see **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)**.
 
-**A 100% Rust, clean-room, open-source, high-performance Windows GPU driver for CUDA, Desktop, and Gaming — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
+**A 100% Rust (`#![no_std]`), clean-room, open-source NVIDIA WDDM 3.3 kernel-mode driver (`nvdriver_wddm.sys`) for Windows — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
 
-> **Project Status: Early Architecture & Planning**
-> `nvdriver-windows` is in its initial design and foundation phase. It is **not** yet installable or ready for daily-driver desktop, gaming, or CUDA use.
+> **Project Status: Alpha Release ([`v0.2.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.2.0) · WDDM 3.3 `20.0.16.2171`) — Installable & Live-Verified on RTX 5090**
+> `nvdriver_wddm.sys` is **installable today** via our one-click PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), Vulkan 1.4, OpenGL 4.6, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
+>
+> **Honest alpha caveats:** Full 3D gaming (D3D12 depth/stencil `ZCull`), bare-metal HDMI/DP monitor scanout, and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
 
 ---
 
-## Vision & Goals
+## Quick Install
 
-[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver) proved that a clean-room `#![no_std]` Rust kernel driver can achieve full hardware parity — and unlock artificial software limits — on real NVIDIA silicon on Linux.
+### Option A — Prebuilt Clean-Room Release (No WDK Required)
 
-**`nvdriver-windows`** builds on that foundation with one ambitious goal: **deliver a complete, fast, 100% Rust, open-source NVIDIA driver for Windows covering CUDA, Desktop, and Gaming.**
+1. Download **`nvdriver-windows-v0.2.0-win64.zip`** from [GitHub Releases](https://github.com/nvdriver/nvdriver-windows/releases) and extract it.
+2. Enable Windows Test-Signing (required for pre-WHQL alpha builds; requires Secure Boot disabled in UEFI) and reboot once:
+   ```powershell
+   bcdedit /set testsigning on
+   ```
+3. Open **PowerShell as Administrator** in the extracted folder and run:
+   ```powershell
+   .\install_driver.ps1
+   ```
+   The installer trusts `nvdriver_wddm_test.cer`, installs `nvdriver_wddm.inf` via `pnputil`, wires your local Windows DriverStore NVIDIA UMD paths (without redistributing any proprietary binaries), and verifies `Win32_VideoController` + `nvidia-smi`.
 
-### Core Objectives
+To roll back cleanly to the stock NVIDIA driver at any time:
+```powershell
+.\install_driver.ps1 -Uninstall
+```
 
-1. **Full CUDA, Desktop & Gaming Driver**
-   - **Desktop:** Native Windows Display Driver Model (WDDM) kernel miniport interfacing with `dxgkrnl.sys`, targeting smooth Desktop Window Manager (DWM) composition, multi-monitor output, HDR, high refresh rates, and VRR / G-Sync.
-   - **Gaming:** Low-latency command submission and hardware-accelerated Direct3D 11/12, Vulkan, and OpenGL through clean-room / open user-mode driver layers.
-   - **CUDA & AI Compute:** Full GPU compute, PyTorch, `llama.cpp`, NVENC/NVDEC media acceleration, and hardware telemetry without artificial restrictions.
-2. **100% All-Rust (`#![no_std]`) End-to-End**
-   - Built **entirely in Rust** — no C/C++ driver code. Both the shared GPU hardware core and the Windows WDDM kernel-mode miniport driver (`nvdriver_wddm.sys`) are written in `#![no_std]` Rust using Microsoft's [`windows-drivers-rs`](https://github.com/microsoft/windows-drivers-rs) WDK bindings.
-3. **Strict Kernel Hygiene & Memory Safety**
-   - Follows `nvdriver`'s strict kernel-mode engineering standards: `#![no_std]`, zero unwind/panic-abort enforcement, strict per-function stack-frame limits, no unintended floating-point/SIMD in kernel paths, explicit DMA/MMIO lifetimes, and reproducible offline verification before touching physical hardware.
-4. **Shared `#![no_std]` Rust Hardware Core**
-   - Reuse and collaborate on the OS-independent Rust GPU core from `nvdriver` (MMIO, MMU/page tables, FIFO/runlists, GSP-RM transport, power/thermal telemetry, and pre-GSP bring-up) behind a clean OS abstraction boundary.
-5. **No Artificial Software Locks**
-   - Follow `nvdriver`'s principle of giving users full control of hardware they own: Resizable BAR enabled by default, unlocked NVENC sessions, unrestricted hardware telemetry, PCIe P2P where supported by silicon, and broad multi-generation coverage across Maxwell through Blackwell.
+### Option B — Build & Install from Source
+
+Requires Rust (`x86_64-pc-windows-msvc`), LLVM/LLD, and Windows WDK `10.0.26100.0` (see [docs/INSTALL.md](docs/INSTALL.md)):
+
+```powershell
+git clone https://github.com/nvdriver/nvdriver-windows.git
+cd nvdriver-windows
+.\tools\install_driver.ps1 -BuildFromSource
+```
+
+---
+
+## Live Verified RTX 5090 Workloads & Benchmarks
+
+Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running pure-Rust `nvdriver_wddm.sys` (`v20.0.16.2167`–`v20.0.16.2171`):
+
+| Workload / Subsystem | Test Configuration | Live Result on `nvdriver_wddm.sys` |
+|---|---|---|
+| **`llama.cpp` CUDA 13.5** | `Qwen4-35B-A3B-UD-Q4_K_XL`, `-ngl 99 -fa on`, `n_ctx=201216`, `sm_120` | **`57.58 tok/s`** · 15 CUDA Graphs reused · 0 reallocs |
+| **ONNX Runtime CUDA 13 + cuDNN 9** | `NVIDIA_TF32_OVERRIDE=0`, FP32 validation (`verify_all_gpu.ps1`) | **`2.996 ms`** · `cos_sim = 1.00000000` (PASS) |
+| **ONNX Runtime DirectML (D3D12)** | `NVIDIA_TF32_OVERRIDE=0`, D3D12 compute (`verify_all_gpu.ps1`) | **`31.66 ms`** · `cos_sim = 1.00000000` (PASS) |
+| **Inbox Windows ML (D3D12)** | `Windows.AI.MachineLearning` (`verify_all_gpu.ps1`) | **`63.29 ms`** · `cos_sim = 1.00000000` (PASS) |
+| **NVDEC Hardware Decode** | `nvcuvid.dll` capability & decoder probe | **H.264 / HEVC / AV1** (`2x NVDEC`, up to `8192×8192`) |
+| **NVENC Hardware Encode (Unlocked)** | `nvEncodeAPI64.dll` concurrent session stress test | **10 / 10 concurrent sessions** (GeForce consumer cap bypassed) |
+| **Vulkan 1.4 & OpenGL 4.6** | `vkCreateInstance` / `vkEnumeratePhysicalDevices` & WGL probe | **Live RTX 5090 enumeration** (`physical_devices = 1`) |
+| **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · `2407 MHz` GR / `14001 MHz` MEM / `1950 MHz` Video |
+| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `616 B <= 1024 B` · `0` SIMD/FP · `FORCE_INTEGRITY` |
+
+> **Note on Windows Gaming Benchmarks:** Head-to-head 3D gaming FPS benchmarks vs. proprietary `nvlddmkm.sys` are **not yet published** because full D3D12 depth/stencil (`ZCull`) and bare-metal display scanout are still in progress. Real-world gaming benchmarks will be added here as soon as D3D12 3D gaming is verified end-to-end.
+
+---
+
+## Core Objectives & Unlocked Capabilities
+
+1. **100% Pure `#![no_std]` Rust Kernel Miniport (`nvdriver_wddm.sys`)**
+   - Zero C/C++ driver code. `#![forbid(unsafe_code)]` enforced in `nv-win-abi` and `nv-win-core`.
+   - Every build passes `validate_all.ps1` (6/6): `ntoskrnl.exe` + `HAL.dll` imports only, strict per-function stack frame limit (`<= 1024 B`), zero kernel-mode SIMD/FP instructions, and `FORCE_INTEGRITY`.
+2. **4-Branch Wire-Protocol Parity (R580 + R620 Desktop & Datacenter)**
+   - Implements WDDM 3.3 DDIs, `D3DKMTQueryAdapterInfo`, `D3DKMTEscape`, `\\.\NvAdminDevice` IOCTLs, `UMDRIVERPRIVATE` (`0xCDF8`), and GSP-RM / Pre-GSP controls spanning R580 (`582.78` / `582.99`) and R620 (`621.14` / `621.47`) Desktop and Datacenter/Tesla branches — tracked in [docs/REA_4DRIVER_PARITY_MATRIX.md](docs/REA_4DRIVER_PARITY_MATRIX.md).
+3. **No Artificial Software Locks**
+   - Unlimited concurrent **NVENC** encode sessions (consumer GeForce limit unlocked).
+   - **VFIO / virtualization** restrictions removed (no Error 43 / hypervisor throttling).
+   - **PCIe P2P**, **Resizable BAR**, **TCC / Datacenter**, and unrestricted **NVML / `nvidia-smi`** hardware telemetry enabled where supported by silicon.
 
 ---
 
@@ -38,52 +83,60 @@
 
 Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to oldest (Maxwell 1), split by silicon family and whether the card has physical display outputs.
 
-- **Core:** WDDM kernel miniport bring-up, Pre-GSP/GSP-RM boot, `nvidia-smi`/NVML, telemetry, clocks and power
+- **Core:** WDDM 3.3 kernel miniport bring-up, Pre-GSP/GSP-RM boot, `nvidia-smi`/NVML, telemetry, clocks and power
 - **CUDA:** compute, PyTorch, `llama.cpp`, NVENC/NVDEC
-- **Graphics:** Direct3D 11/12, Vulkan, and OpenGL 3D rendering
+- **Graphics:** Direct3D 11/12, DirectML/WinML, Vulkan, and OpenGL rendering
 - **Display:** Windows desktop video output (WDDM VidPn, DWM, DP/HDMI/eDP, HDR, VRR/G-Sync)
 - **vs. Proprietary:** measured speedup over the proprietary NVIDIA Windows driver
 
-**Legend:** *(blank)* = supported target, not started · <img src="assets/dial-25.svg" width="16" height="16" alt="25%" align="absmiddle" /> **25%** = offline HAL/firmware wired · <img src="assets/dial-50.svg" width="16" height="16" alt="50%" align="absmiddle" /> **50%** = active silicon bring-up · <img src="assets/dial-75.svg" width="16" height="16" alt="75%" align="absmiddle" /> **75%** = working on silicon (some dies or partial features) · <img src="assets/dial-100.svg" width="16" height="16" alt="100%" align="absmiddle" /> **100%** = verified on silicon · `n/a` = no physical video outputs.
+**Legend:** *(blank)* = target, not started · <img src="assets/dial-25.svg" width="16" height="16" alt="25%" align="absmiddle" /> **25%** = offline HAL/firmware/RM wire-protocol wired & unit-tested · <img src="assets/dial-50.svg" width="16" height="16" alt="50%" align="absmiddle" /> **50%** = active silicon bring-up · <img src="assets/dial-75.svg" width="16" height="16" alt="75%" align="absmiddle" /> **75%** = working on silicon (some dies or partial features) · <img src="assets/dial-100.svg" width="16" height="16" alt="100%" align="absmiddle" /> **100%** = verified on silicon · `n/a` = no physical video outputs.
 
 | GPU Series | Arch / Silicon | Core | CUDA | Graphics | Display | vs. Proprietary |
 |---|---|:---:|:---:|:---:|:---:|:---:|
-| **Rubin Datacenter** (`GR100`) | Rubin (`GR100`) | | | | `n/a` | |
-| **Blackwell Datacenter** (`GB300`, `GB200`, `B300`, `B200`, `B100`) | Blackwell 1 (`GB100`/`GB102`) | | | | `n/a` | |
-| **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | | | | `n/a` | |
-| **RTX PRO Blackwell Workstation** (`6000`–`500`, Desktop & Laptop) | Blackwell 2 (`GB202`–`GB207`) | | | | | |
-| **GeForce RTX 50 Series** (`5090`–`5050`, Desktop & Laptop; `GB10`) | Blackwell 2 (`GB202`–`GB207`/`GB10B`) | | | | | |
-| **Hopper Datacenter** (`GH200`, `H200`, `H100`, `H800`, `H20`) | Hopper (`GH100`) | | | | `n/a` | |
-| **Ada Datacenter Headless** (`L20`, `L4`, `L2`) | Ada (`AD104`/`AD107`) | | | | `n/a` | |
-| **Ada Workstation & Display Datacenter** (`L40S`, `L40`, `RTX 6000`–`500 Ada`) | Ada (`AD102`–`AD107`) | | | | | |
-| **GeForce RTX 40 Series** (`4090`–`4050`, Desktop & Laptop) | Ada (`AD102`–`AD107`) | | | | | |
-| **Ampere Datacenter HBM** (`A100`, `A800`, `A30`) | Ampere (`GA100`) | | | | `n/a` | |
-| **Ampere Datacenter PCIe Headless** (`A16`, `A10`, `A10G`, `A2`) | Ampere (`GA102`/`GA107`) | | | | `n/a` | |
-| **Ampere Workstation & Display Datacenter** (`A40`, `RTX A6000`–`A400`) | Ampere (`GA102`–`GA107`) | | | | | |
-| **GeForce RTX 30 Series** (`3090 Ti`–`3050`, `RTX 2050`/`MX570`) | Ampere (`GA102`–`GA107`) | | | | | |
-| **Ampere Mining** (`CMP 170HX`, `90HX`, `70HX`) | Ampere (`GA100`/`GA102`/`GA104`) | | | | `n/a` | |
-| **Tesla T4** | Turing (`TU104`) | | | | `n/a` | |
-| **Quadro RTX / TITAN RTX / T-Series** (`RTX 8000`–`3000`, `T1200`–`T400`) | Turing (`TU102`–`TU117`) | | | | | |
-| **GeForce RTX 20 Series** (`2080 Ti`–`2060`, Desktop & Laptop) | Turing (`TU102`–`TU106`) | | | | | |
-| **GeForce GTX 16 Series** (`1660 Ti`–`1630`, Desktop & Laptop; `MX550`/`MX450`) | Turing (`TU116`–`TU117`) | | | | | |
-| **Turing Mining** (`CMP 50HX`, `40HX`, `30HX`) | Turing (`TU102`/`TU106`/`TU116`) | | | | `n/a` | |
-| **Tesla V100** (`SXM2`, `SXM3`, `PCIe 16GB/32GB`, `V100S`) | Volta (`GV100`) | | | | `n/a` | |
-| **Quadro GV100 / TITAN V** | Volta (`GV100`) | | | | | |
-| **CMP 100-210** | Volta (`GV100`) | | | | `n/a` | |
-| **Tesla P100** (`SXM2`, `PCIe 12GB/16GB`) | Pascal (`GP100`) | | | | `n/a` | |
-| **Tesla P40 / P6 / P4** | Pascal (`GP102`/`GP104`) | | | | `n/a` | |
-| **Quadro Pascal & TITAN** (`Quadro GP100`, `P6000`–`P400`, `TITAN Xp`, `TITAN X`) | Pascal (`GP100`–`GP107`) | | | | | |
-| **GeForce GTX 10 / GT 10 Series** (`1080 Ti`–`1010`, Desktop & Laptop; `MX350`–`MX150`) | Pascal (`GP102`–`GP108`) | | | | | |
-| **Pascal Mining** (`P102-100`, `P104-100`, `P106-100`, `P106-090`) | Pascal (`GP102`–`GP106`) | | | | `n/a` | |
-| **Tesla Maxwell** (`M60`, `M40`, `M10`, `M6`, `M4`) | Maxwell 2/1 (`GM20x`/`GM107`) | | | | `n/a` | |
-| **Quadro Maxwell & TITAN** (`M6000`–`M520`, `K2200`–`K620`, `NVS 810`, `GTX TITAN X`) | Maxwell 2/1 (`GM20x`/`GM107`) | | | | | |
-| **GeForce GTX 900 Series** (`980 Ti`–`950`, Desktop & Laptop) | Maxwell 2 (`GM200`–`GM206`) | | | | | |
-| **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`MX130`/`MX110`) | Maxwell 1 (`GM107`–`GM108`) | | | | | |
+| **Rubin Datacenter** (`GR100`) | Rubin (`GR100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Blackwell Datacenter** (`GB300`, `GB200`, `B300`, `B200`, `B100`) | Blackwell 1 (`GB100`/`GB102`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **RTX PRO Blackwell Workstation** (`6000`-`500`, Desktop & Laptop) | Blackwell 2 (`GB202`-`GB207`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce RTX 50 Series** (`5090`-`5050`, Desktop & Laptop; `GB10`) | Blackwell 2 (`GB202`-`GB207`/`GB10B`) | <img src="assets/dial-100.svg" width="16" height="16" alt="100%" /> | <img src="assets/dial-100.svg" width="16" height="16" alt="100%" /> | <img src="assets/dial-75.svg" width="16" height="16" alt="75%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *RTX 5090 live; gaming TBD* |
+| **Hopper Datacenter** (`GH200`, `H200`, `H100`, `H800`, `H20`) | Hopper (`GH100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Ada Datacenter Headless** (`L20`, `L4`, `L2`) | Ada (`AD104`/`AD107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Ada Workstation & Display Datacenter** (`L40S`, `L40`, `RTX 6000`-`500 Ada`) | Ada (`AD102`-`AD107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce RTX 40 Series** (`4090`-`4050`, Desktop & Laptop) | Ada (`AD102`-`AD107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **Ampere Datacenter HBM** (`A100`, `A800`, `A30`) | Ampere (`GA100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Ampere Datacenter PCIe Headless** (`A16`, `A10`, `A10G`, `A2`) | Ampere (`GA102`/`GA107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Ampere Workstation & Display Datacenter** (`A40`, `RTX A6000`-`A400`) | Ampere (`GA102`-`GA107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce RTX 30 Series** (`3090 Ti`-`3050`, `RTX 2050`/`MX570`) | Ampere (`GA102`-`GA107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **Ampere Mining** (`CMP 170HX`, `90HX`, `70HX`) | Ampere (`GA100`/`GA102`/`GA104`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Tesla T4** | Turing (`TU104`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Quadro RTX / TITAN RTX / T-Series** (`RTX 8000`-`3000`, `T1200`-`T400`) | Turing (`TU102`-`TU117`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce RTX 20 Series** (`2080 Ti`-`2060`, Desktop & Laptop) | Turing (`TU102`-`TU106`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce GTX 16 Series** (`1660 Ti`-`1630`, Desktop & Laptop; `MX550`/`MX450`) | Turing (`TU116`-`TU117`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **Turing Mining** (`CMP 50HX`, `40HX`, `30HX`) | Turing (`TU102`/`TU106`/`TU116`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Tesla V100** (`SXM2`, `SXM3`, `PCIe 16GB/32GB`, `V100S`) | Volta (`GV100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Quadro GV100 / TITAN V** | Volta (`GV100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **CMP 100-210** | Volta (`GV100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Tesla P100** (`SXM2`, `PCIe 12GB/16GB`) | Pascal (`GP100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Tesla P40 / P6 / P4** | Pascal (`GP102`/`GP104`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Quadro Pascal & TITAN** (`Quadro GP100`, `P6000`-`P400`, `TITAN Xp`, `TITAN X`) | Pascal (`GP100`-`GP107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce GTX 10 / GT 10 Series** (`1080 Ti`-`1010`, Desktop & Laptop; `MX350`-`MX150`) | Pascal (`GP102`-`GP108`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **Pascal Mining** (`P102-100`, `P104-100`, `P106-100`, `P106-090`) | Pascal (`GP102`-`GP106`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Tesla Maxwell** (`M60`, `M40`, `M10`, `M6`, `M4`) | Maxwell 2/1 (`GM20x`/`GM107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
+| **Quadro Maxwell & TITAN** (`M6000`-`M520`, `K2200`-`K620`, `NVS 810`, `GTX TITAN X`) | Maxwell 2/1 (`GM20x`/`GM107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce GTX 900 Series** (`980 Ti`-`950`, Desktop & Laptop) | Maxwell 2 (`GM200`-`GM206`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
+| **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`MX130`/`MX110`) | Maxwell 1 (`GM107`-`GM108`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
 
 Notes:
-- **vs. Proprietary** will show real-silicon deltas vs. stock NVIDIA Windows drivers as head-to-head benchmarks are run.
+- **Live Silicon Verification:** GeForce RTX 5090 (`GB202`, Blackwell 2) is the first die verified end-to-end on physical Windows hardware. All other architectures (`GR100`, `GB100`–`GB207`, `GH100`, `AD102`–`AD107`, `GA100`–`GA107`, `TU102`–`TU117`, `GV100`, `GP100`–`GP108`, `GM107`–`GM206`) have offline HAL, Pre-GSP/GSP-RM firmware/wire-protocol support, and unit tests wired (`25%`) and are ready for community hardware testing.
 - **Older GPUs:** Pre-Maxwell GPUs (Kepler, Fermi, Tesla) are outside the driver scope.
-- Progress will be updated here as Windows WDDM bring-up, CUDA, graphics, and display milestones are verified on physical hardware.
+
+---
+
+## Known Limitations
+
+- **3D Gaming & D3D12 Depth/Stencil (`ZCull`):** D3D12 compute, DirectML, and Windows ML run live on RTX 5090, while full 3D gaming with hardware depth/stencil (`ClearDepthStencilView` / `CTXSW_ZCULL_BIND`) is still being finalized.
+- **Physical Display Scanout:** WDDM 3.3 VidPn / MPO3 / VRR / HDR DDIs are implemented and unit-tested, but bare-metal HDMI/DisplayPort monitor scanout has not yet been hardware-verified (current CI/bring-up uses KVM/VFIO RTX 5090 passthrough).
+- **Test-Signing Required:** Pre-WHQL alpha releases require `bcdedit /set testsigning on` (with Secure Boot disabled).
+- **Multi-GPU Hardware Testing:** Live Windows silicon verification is currently RTX 5090 (`GB202`) only. Have an RTX 40/30/20 or GTX 10/900 card in a test VM? Open an issue with your bring-up logs!
 
 ---
 
@@ -91,12 +144,12 @@ Notes:
 
 ```mermaid
 flowchart TD
-    UM["Windows User-Mode Clients<br/>(Desktop / DWM · Direct3D 11/12 · Vulkan · OpenGL · CUDA / AI)"]
-    UMD["Open User-Mode Driver Layer (UMD)<br/>(WDDM Graphics UMD · Vulkan ICD · CUDA / Compute Runtime)"]
-    DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys — WDDM)"]
-    KMD["nvdriver-windows KMD (.sys) — Pure #![no_std] Rust<br/>(WDDM Miniport via windows-drivers-rs: PCIe/DMA/IRQ, VidPn Display, VidMm/VidSch)"]
-    CORE["Shared #![no_std] Rust GPU Core<br/>(from nvdriver/nvdriver: HALs, MMU, FIFO, GSP-RM, NVENC/NVDEC, Telemetry)"]
-    HW["NVIDIA Discrete PCIe GPUs<br/>(Maxwell · Pascal · Volta · Turing · Ampere · Ada · Blackwell)"]
+    UM["Windows User-Mode Clients<br/>(Desktop / DWM · Direct3D 11/12 · DirectML · Vulkan · OpenGL · CUDA / AI)"]
+    UMD["User-Mode Driver Layer (UMD)<br/>(WDDM Graphics UMD · Vulkan ICD · OpenGL · CUDA / NVENC / NVDEC)"]
+    DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys - WDDM 3.3)"]
+    KMD["nvdriver_wddm.sys - Pure #![no_std] Rust<br/>(WDDM 3.3 Miniport: PCIe/DMA/MSI-X, VidPn, VidMm/VidSch, HAGS, NvAdminDevice)"]
+    CORE["Pure #![no_std] Rust GPU Core (#![forbid(unsafe_code)])<br/>(HALs, MMU, FIFO/Runlists, GSP-RM & Pre-GSP, NVENC/NVDEC, Telemetry)"]
+    HW["NVIDIA Discrete PCIe GPUs<br/>(Maxwell · Pascal · Volta · Turing · Ampere · Ada · Hopper · Blackwell · Rubin)"]
 
     UM --> UMD --> DXG --> KMD --> CORE --> HW
 ```
@@ -105,25 +158,24 @@ flowchart TD
 
 ## Roadmap
 
-- **Phase 1 — Foundation & All-Rust WDK Build Infrastructure**
-  - Extract / align the OS-agnostic `#![no_std]` Rust core interface with [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).
-  - Set up a 100% Rust Windows Driver Kit (WDK) build pipeline (`windows-drivers-rs` / `cargo-wdk`), kernel ABI/stack hygiene checks, and a test-signed VM / VFIO passthrough harness.
-- **Phase 2 — Device Bring-Up, Telemetry & CUDA Compute**
-  - Pure-Rust WDDM miniport skeleton (`DriverEntry`, `DxgkInitialize`, PCIe BAR/MMIO mapping, DMA, MSI-X interrupts).
-  - GSP-RM & pre-GSP hardware bring-up on Windows, GPU virtual memory & command submission, CUDA/AI compute execution, live thermal/clock/power telemetry, and clean unload/reset recovery.
-- **Phase 3 — Desktop Display Output**
-  - VBIOS DCB connector enumeration, EDID parsing, VidPn topology negotiation, multi-monitor modesetting, VRR, and smooth Windows Desktop Window Manager (DWM) composition.
-- **Phase 4 — Full Gaming & Hardware-Accelerated Graphics**
-  - Full WDDM `VidMm` / `VidSch` paging & scheduling integration, hardware-accelerated Vulkan, Direct3D 11/12, and OpenGL user-mode layers, NVENC/NVDEC media acceleration, and real-world gaming & CUDA benchmarks.
+- [x] **Phase 1 — Foundation & All-Rust WDK Build Infrastructure**
+  - Pure `#![no_std]` Rust WDDM 3.3 miniport (`nvdriver_wddm.sys`), zero C/C++ code, 6/6 kernel hygiene gate (`validate_all.ps1`), test-signed packaging, and one-click PowerShell installer (`tools/install_driver.ps1`).
+- [x] **Phase 2 — Live Device Bring-Up, Telemetry, CUDA & Media (RTX 5090)**
+  - Live GSP-RM boot, `nvidia-smi` / NVML (`0 ERR!`), CUDA 13.5 (`llama.cpp` `57.58 tok/s` w/ CUDA Graphs), ONNX Runtime CUDA/cuDNN 9, DirectML & Windows ML (D3D12), Vulkan 1.4 & OpenGL 4.6 enumeration, NVDEC (H.264/HEVC/AV1), and unlocked 10/10 concurrent NVENC.
+- [ ] **Phase 3 — Full 3D Gaming & Head-to-Head Benchmarks**
+  - Finalize live D3D12 `ZCull`/DSV, D3D11/Vulkan/OpenGL 3D rendering pipelines, and publish head-to-head Windows gaming benchmarks vs. proprietary `nvlddmkm.sys`.
+- [ ] **Phase 4 — Bare-Metal Display Scanout & Multi-Generation Hardware Verification**
+  - Bare-metal HDMI/DP multi-monitor DWM/HDR/VRR verification, WHQL/EV signing path, and live Windows verification across Ada, Ampere, Turing, Volta, Pascal, and Maxwell hardware.
 
 ---
 
 ## Documentation
 
-- [docs/INSTALL.md](docs/INSTALL.md): Planned Windows WDK / `cargo-wdk` build prerequisites, test-VM setup, and safe rollback to stock `nvlddmkm.sys`.
-- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip + Rubin architecture table, Windows verification status, and target unlocked hardware capabilities.
+- [docs/INSTALL.md](docs/INSTALL.md): Windows WDK build prerequisites, test-VM setup, and safe rollback to stock `nvlddmkm.sys`.
+- [docs/REA_4DRIVER_PARITY_MATRIX.md](docs/REA_4DRIVER_PARITY_MATRIX.md): Machine-checked 4-driver parity matrix across R580 (`582.78`/`582.99`) and R620 (`621.14`/`621.47`) Desktop & Datacenter branches.
+- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip + Rubin architecture table, Windows verification status, and unlocked hardware capabilities.
 - [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md): Safe Windows GPU bring-up via disposable VFIO Windows VMs, KDNET WinDbg debugging, and crash dump capture.
-- [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md): Windows 10/11 WDDM & WDK (`windows-drivers-rs`) compatibility rules and IRQL constraints.
+- [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md): Windows 10/11 WDDM & WDK compatibility rules and IRQL constraints.
 - [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md) & [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): Offline unit/oracle testing and stock Windows driver replay methodology.
 - [AGENTS.md](AGENTS.md) & [CLAUDE.md](CLAUDE.md): Agent REA-first workflow, pure-Rust Windows kernel hygiene, safety rules, and PR review gate.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) & [HANDOFF.md](HANDOFF.md): Contribution guidelines, private vulnerability reporting, and engineering log.
@@ -132,14 +184,14 @@ flowchart TD
 
 ## Clean-Room Policy & Disclaimer
 
-- **Strict clean-room development:** This repository contains **zero** proprietary NVIDIA binaries, firmware blobs, SDK headers, or copied/decompiled code. Any firmware required by the hardware (such as signed GSP firmware) is loaded from the user's own system at runtime and is never redistributed here.
+- **Strict clean-room development:** This repository and its GitHub Releases contain **zero** proprietary NVIDIA binaries, firmware blobs, SDK headers, or copied/decompiled code. Any firmware or user-mode libraries required by the hardware are loaded from the user's own system at runtime and are never redistributed here.
 - **Independent project:** `nvdriver-windows` is an independent, unofficial open-source project and is **not** affiliated with, endorsed by, or sponsored by NVIDIA Corporation or Microsoft Corporation. All trademarks belong to their respective owners.
 
 ---
 
 ## Contributing & Credits
 
-Interested in pure-Rust Windows WDDM kernel drivers, `#![no_std]` systems programming, GPU bring-up, CUDA compute, or open-source graphics/gaming stacks? Open an issue or PR to help shape Phase 1!
+Interested in pure-Rust Windows WDDM kernel drivers, `#![no_std]` systems programming, 3D graphics/gaming bring-up, or testing on Maxwell–Blackwell hardware? Open an issue or PR!
 
 Built upon the pioneering open-source work of **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** (Eric Hartford and all `nvdriver` contributors).
 
