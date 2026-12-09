@@ -1,5 +1,19 @@
 # nvdriver-windows — The Official Unofficial NVIDIA Windows Driver
 
+<p align="center">
+  <a href="https://github.com/nvdriver/nvdriver-windows/releases/download/v0.2.0/nvdriver-windows-v0.2.0-win64.msi">
+    <img src="https://img.shields.io/badge/Download_Windows_Installer-v0.2.0_(.msi)-76B900?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer (.msi)" />
+  </a>
+  <a href="https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.2.0">
+    <img src="https://img.shields.io/badge/GitHub_Release-v0.2.0_Alpha-blue?style=for-the-badge&logo=github" alt="GitHub Release v0.2.0" />
+  </a>
+  <a href="https://github.com/nvdriver/nvdriver-windows/releases/download/v0.2.0/nvdriver-windows-v0.2.0-win64.zip">
+    <img src="https://img.shields.io/badge/Portable_Zip-v0.2.0_(.zip)-555555?style=for-the-badge" alt="Download Portable Zip" />
+  </a>
+</p>
+
+> **Direct Download (64-bit Windows 10 / 11):** **[`nvdriver-windows-v0.2.0-win64.msi`](https://github.com/nvdriver/nvdriver-windows/releases/download/v0.2.0/nvdriver-windows-v0.2.0-win64.msi)** · [All Release Assets & SHA-256 Checksums](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.2.0) · [Quick Install & Rollback Guide](#quick-install)
+
 <img width="1376" height="768" alt="nvdriver-windows - The Official Unofficial NVIDIA Windows Driver" src="assets/hero.jpg" />
 
 > **Platform:** This is the **Windows** driver repository. For Linux, see **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)**.
